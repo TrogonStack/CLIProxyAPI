@@ -334,6 +334,12 @@ type Manager struct {
 	// Auto refresh state
 	refreshCancel context.CancelFunc
 	refreshLoop   *authAutoRefreshLoop
+	// refreshDispatcher, when set, takes the refreshes the scheduler finds due
+	// in place of refreshing inline, under m.mu.
+	refreshDispatcher RefreshDispatcher
+	// refreshRequested is how long each credential was parked when its refresh
+	// was handed to the dispatcher, under m.mu.
+	refreshRequested map[string]time.Time
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
 	// deferredRefreshLog deduplicates visible refresh deferral logs per credential under m.mu.
