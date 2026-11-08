@@ -339,6 +339,12 @@ func (h *Handler) resolveXAIToken(ctx context.Context, auth *coreauth.Auth, requ
 	}
 	svc := xaiauth.NewXAIAuthWithProxyURL(cfg, proxyURL)
 	tokenEndpoint := xaiTokenEndpoint(auth)
+	if h != nil {
+		var errJournal error
+		if ctx, errJournal = h.authManager.BindRefreshJournal(ctx, auth); errJournal != nil {
+			return "", errJournal
+		}
+	}
 	td, errRefresh := svc.RefreshTokens(ctx, refreshToken, tokenEndpoint)
 	if errRefresh != nil {
 		return "", errRefresh

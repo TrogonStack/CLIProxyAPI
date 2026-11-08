@@ -2207,17 +2207,11 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if exec == nil && plugin == nil {
 		return nil, errors.New("auth or executor not found")
 	}
-	if plugin == nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-		if resolver, okResolver := store.(interface {
-			RefreshJournalFor(*Auth) (codex.RefreshJournal, error)
-		}); okResolver {
-			journal, errJournal := resolver.RefreshJournalFor(auth)
-			if errJournal != nil {
-				return nil, fmt.Errorf("resolve credential refresh journal: %w", errJournal)
-			}
-			ctx = codex.WithRefreshJournal(ctx, journal)
-		} else if journal, okJournal := store.(codex.RefreshJournal); okJournal {
-			ctx = codex.WithRefreshJournal(ctx, journal)
+	// A plugin refresh sends the grant itself, so no journal can guard it.
+	if plugin == nil {
+		var errJournal error
+		if ctx, errJournal = bindRefreshJournal(ctx, store, auth, exec); errJournal != nil {
+			return nil, errJournal
 		}
 	}
 	if registrationEpoch != 0 && auth.RegistrationEpoch != registrationEpoch {
