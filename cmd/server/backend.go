@@ -275,6 +275,8 @@ func detectNatsBackend(env backendEnv) openBackendFunc {
 		if cfg == nil {
 			cfg = &config.Config{}
 		}
+		// The watch outlives this function's startup deadline.
+		inst.StartSync(context.Background())
 		return &openedBackend{
 			tokenStore: inst,
 			configPath: inst.ConfigPath(),
