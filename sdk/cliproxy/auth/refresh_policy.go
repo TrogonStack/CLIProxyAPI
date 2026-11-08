@@ -19,6 +19,10 @@ const (
 	RefreshSingleUse GrantPolicy = iota
 	// RefreshNone is for grants that stay valid after use, so sending one twice is harmless.
 	RefreshNone
+	// RefreshLease is for grants that stay valid after use but where a refresh is
+	// worth doing once: the replica that refreshes holds a short lease, and
+	// replicas that find it held leave the refresh to the holder.
+	RefreshLease
 )
 
 // GrantPolicyProvider is implemented by executors whose grants are not single-use.
@@ -73,7 +77,7 @@ func (m *Manager) BindRefreshJournal(ctx context.Context, auth *Auth) (context.C
 
 // refreshJournalFor picks the journal bound to a refresh of auth, nil for none.
 func refreshJournalFor(store Store, auth *Auth, exec ProviderExecutor) (codex.RefreshJournal, error) {
-	if GrantPolicyOf(exec) == RefreshNone {
+	if GrantPolicyOf(exec) != RefreshSingleUse {
 		return nil, nil
 	}
 	if shared, ok := store.(SharedRefreshJournal); ok && shared.SharesRefreshJournal() {

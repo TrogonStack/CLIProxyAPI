@@ -2229,6 +2229,14 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if credentialVersion != 0 && failedAccessToken != "" {
 		m.markRejectedAccessToken(id, failedAccessToken)
 	}
+	// A request that needs a usable token now refreshes even when another
+	// replica holds the lease; the grant is reusable, so it only costs a call.
+	needed := forceRefresh || failedAccessToken != "" || !isBackgroundRefreshContext(ctx)
+	release, leaseHeld := acquireRefreshLease(ctx, store, auth, exec, needed)
+	if leaseHeld {
+		return auth.Clone(), nil
+	}
+	defer release()
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
 	}
