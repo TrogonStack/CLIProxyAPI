@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/store/natsstore/natstest"
@@ -361,6 +362,32 @@ func TestStoreReplicasAgreeOnOneServerID(t *testing.T) {
 	}
 }
 
+func TestStoreNeverSharesAPlaintextManagementSecret(t *testing.T) {
+	f := newStoreFixture(t)
+	ctx := testContext(t)
+	const secret = "plain-secret-value"
+	edited := configText(t, 9000) + "remote-management:\n  secret-key: " + secret + "\n"
+	for name, persist := range map[string]func(*Store) error{
+		"persist": func(s *Store) error { return s.PersistConfig(ctx) },
+		"commit":  func(s *Store) error { return s.EditConfig(ctx, func() error { return nil }) },
+	} {
+		store := f.open()
+		if err := store.Bootstrap(ctx, f.example); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(store.ConfigPath(), []byte(edited), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := persist(store); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		data, _, err := f.open().config.Read(ctx)
+		if err != nil || strings.Contains(string(data), secret) || !strings.Contains(string(data), "9000") {
+			t.Fatalf("%s: stored config leaks the secret or lost the edit (%v)", name, err)
+		}
+	}
+}
+
 func TestStoreOptionalConfigStartsWithoutOne(t *testing.T) {
 	f := newStoreFixture(t)
 	ctx := testContext(t)
@@ -404,5 +431,44 @@ func TestStoreWritesCarryTheReplicaOrigin(t *testing.T) {
 	// The payload is the file, untouched by the wrapping.
 	if got := string(authEntry.Value); got != readFile(t, filepath.Join(first.AuthDir(), "origin.json")) {
 		t.Fatalf("stored payload = %q", got)
+	}
+}
+
+func TestStoreEditConfigReportsConflictAndAdoptsWinner(t *testing.T) {
+	f := newStoreFixture(t)
+	ctx := testContext(t)
+	winner, loser := f.open(), f.open()
+	for _, s := range []*Store{winner, loser} {
+		if err := s.Bootstrap(ctx, f.example); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(winner.ConfigPath(), []byte(configText(t, 9000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := winner.EditConfig(ctx, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(loser.ConfigPath(), []byte(configText(t, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := loser.EditConfig(ctx, func() error { return nil })
+	if !errors.Is(err, ErrConflict) || !errors.Is(err, coreauth.ErrStoreConflict) {
+		t.Fatalf("stale commit = %v, want conflict", err)
+	}
+	if got := readFile(t, loser.ConfigPath()); string(got) != configText(t, 9000) {
+		t.Fatalf("spool after conflict = %q, want the winning config", got)
+	}
+
+	// The next edit builds on the adopted config and lands.
+	if err := os.WriteFile(loser.ConfigPath(), []byte(configText(t, 2)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := loser.EditConfig(ctx, func() error { return nil }); err != nil {
+		t.Fatalf("retry after adopting = %v", err)
+	}
+	if data, _, err := f.open().config.Read(ctx); err != nil || string(data) != configText(t, 2) {
+		t.Fatalf("stored config = %q, %v", data, err)
 	}
 }

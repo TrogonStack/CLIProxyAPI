@@ -335,9 +335,9 @@ func (h *Handler) installPluginFromStore(c *gin.Context, goos, goarch string) {
 		})
 		return
 	}
-	if errSave := config.SaveConfigPreserveComments(h.configFilePath, h.cfg, c.GetBool(ConfigV8ContextKey)); errSave != nil {
+	if errSave := h.saveConfigLocked(c); errSave != nil {
 		h.mu.Unlock()
-		c.JSON(http.StatusInternalServerError, gin.H{
+		c.JSON(configSaveStatus(errSave), gin.H{
 			"error":   "config_save_failed",
 			"message": fmt.Sprintf("plugin file installed at %s but saving config failed: %s", result.Path, errSave.Error()),
 			"path":    result.Path,

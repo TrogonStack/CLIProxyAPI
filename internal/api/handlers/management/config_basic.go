@@ -175,8 +175,17 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if WriteConfig(h.configFilePath, body) != nil {
+	var errWrite error
+	errEdit := h.editConfigFile(c.Request.Context(), func() error {
+		errWrite = WriteConfig(h.configFilePath, body)
+		return errWrite
+	})
+	if errWrite != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to write config"})
+		return
+	}
+	if errEdit != nil {
+		answerConfigSaveError(c, errEdit)
 		return
 	}
 	// Reload into handler to keep memory in sync
