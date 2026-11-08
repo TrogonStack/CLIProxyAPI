@@ -1,0 +1,329 @@
+package natsstore
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+)
+
+// RefreshJournal keeps refresh grant claims and receipts in the refresh bucket.
+// A claim is an atomic Create, so exactly one replica wins a grant, and the
+// receipt replaces the pending marker with a revision compare-and-swap. Nothing
+// here deletes, purges or expires an entry: an incomplete claim is never
+// reclaimed, so a crash between claim and receipt reads back as pending and the
+// grant is not replayed, exactly as with the file journal. Only the claimant
+// can give a claim back, by releasing a grant it knows was not consumed.
+type RefreshJournal struct {
+	kv *KV
+
+	mu sync.Mutex
+	// unconfirmed holds, per grant, the claims this process wrote without
+	// learning whether they landed. Their callers sent nothing, so a claim
+	// found to have landed is still free to use.
+	unconfirmed map[string]map[string]struct{}
+	// held is the claim this process won per grant. Only that exact claim is
+	// completed or released, never one another replica made since.
+	held map[string][]byte
+	// pendingGrace is how long a claim without a receipt counts as an exchange
+	// still running somewhere, after which its outcome is taken as lost.
+	pendingGrace time.Duration
+}
+
+// releasedRefreshClaim marks a claim whose grant was not consumed. It is stored
+// over the claim instead of deleting it, since a deleted entry counts as a claim.
+const releasedRefreshClaim = `{"stage":"released"}`
+
+var _ codex.RefreshJournal = (*RefreshJournal)(nil)
+
+// NewRefreshJournal wraps the refresh bucket. The bucket must have no TTL, as
+// BucketSpec describes; The startup probe checks that.
+func NewRefreshJournal(kv *KV) *RefreshJournal {
+	return &RefreshJournal{
+		kv:           kv,
+		unconfirmed:  make(map[string]map[string]struct{}),
+		held:         make(map[string][]byte),
+		pendingGrace: refreshPendingGrace,
+	}
+}
+
+const (
+	// refreshJournalRetryMin and refreshJournalRetryMax bound the pause between
+	// attempts to record the outcome of an exchange that already happened.
+	refreshJournalRetryMin = 100 * time.Millisecond
+	refreshJournalRetryMax = 2 * time.Second
+	// refreshPendingGrace outlasts a provider call and the retries that record
+	// its outcome.
+	refreshPendingGrace = 2 * time.Minute
+	// refreshClaimCleanup bounds how long a claim nobody uses is chased after a
+	// write that was not confirmed, and refreshClaimLanding how long such a
+	// write may still be on its way.
+	refreshClaimCleanup = 10 * time.Minute
+	refreshClaimLanding = 30 * time.Second
+)
+
+// errRefreshInProgress reports a grant another replica is exchanging right now.
+// The caller sent nothing and finds the outcome when it tries again.
+var errRefreshInProgress = errors.New("another replica is refreshing this credential")
+
+// pendingClaim is a claim without a receipt. The id tells one attempt from another.
+type pendingClaim struct {
+	Stage string `json:"stage"`
+	Claim string `json:"claim,omitempty"`
+}
+
+func newPendingClaim() ([]byte, error) {
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return nil, fmt.Errorf("failed to generate a refresh claim id: %w", err)
+	}
+	return json.Marshal(pendingClaim{Stage: "pending", Claim: hex.EncodeToString(id)})
+}
+
+func isPendingClaim(value []byte) bool {
+	var claim pendingClaim
+	return json.Unmarshal(value, &claim) == nil && claim.Stage == "pending"
+}
+
+// notClaimed reports a claim whose write could not be confirmed. The caller
+// sends nothing, so the grant is untouched and the refresh can be tried again.
+// If the claim did land it is released, or the other replicas would take it for
+// an exchange whose outcome was lost.
+func (j *RefreshJournal) notClaimed(key string, claim []byte, err error) error {
+	j.mu.Lock()
+	if j.unconfirmed[key] == nil {
+		j.unconfirmed[key] = make(map[string]struct{})
+	}
+	j.unconfirmed[key][string(claim)] = struct{}{}
+	j.mu.Unlock()
+	go j.releaseUnused(key, claim)
+	return &codex.RefreshPreSendError{Stage: "claim", Cause: err}
+}
+
+func (j *RefreshJournal) isUnconfirmed(key string, claim []byte) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, ok := j.unconfirmed[key][string(claim)]
+	return ok
+}
+
+// won records the claim this process holds from now on.
+func (j *RefreshJournal) won(key string, claim []byte) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	delete(j.unconfirmed, key)
+	j.held[key] = claim
+}
+
+func (j *RefreshJournal) heldClaim(key string) []byte {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.held[key]
+}
+
+func (j *RefreshJournal) settled(key string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	delete(j.held, key)
+}
+
+// releaseUnused gives back a claim whose caller sent nothing, once the bucket
+// can be reached and only if the claim is the one stored.
+func (j *RefreshJournal) releaseUnused(key string, claim []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), refreshClaimCleanup)
+	defer cancel()
+	started := time.Now()
+	_ = untilRecorded(ctx, func() (bool, error) {
+		attempt, cancelAttempt := context.WithTimeout(ctx, refreshClaimLanding)
+		defer cancelAttempt()
+		entry, err := j.kv.Get(attempt, key)
+		if errors.Is(err, ErrNotFound) {
+			return time.Since(started) < refreshClaimLanding, err
+		}
+		if err != nil {
+			return true, err
+		}
+		if !bytes.Equal(entry.Value, claim) {
+			return false, nil
+		}
+		_, err = j.kv.Update(attempt, key, []byte(releasedRefreshClaim), entry.Revision)
+		return true, err
+	})
+}
+
+// untilRecorded repeats record while the bucket is unavailable, until ctx ends.
+// The exchange already happened, so giving up early would lose its outcome.
+func untilRecorded(ctx context.Context, record func() (retry bool, err error)) error {
+	pause := refreshJournalRetryMin
+	for {
+		retry, err := record()
+		if err == nil || !retry || errors.Is(err, nats.ErrConnectionClosed) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pause):
+		}
+		pause = min(pause*2, refreshJournalRetryMax)
+	}
+}
+
+// validRefreshKey accepts only the sha256 hex digest codex.refreshGrantKey
+// produces, so a malformed key cannot name another entry.
+func validRefreshKey(key string) error {
+	if len(key) != 64 {
+		return fmt.Errorf("invalid refresh journal key")
+	}
+	for _, char := range key {
+		if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') {
+			return fmt.Errorf("invalid refresh journal key")
+		}
+	}
+	return nil
+}
+
+// RefreshClaim records the grant as consumed. It reports false when another
+// claim, completed or not, already exists. A delete marker counts as a claim,
+// so a key someone deleted cannot be claimed again; the grant then reads back
+// as an unresolved outcome rather than as unclaimed. A claim made moments ago is
+// an exchange still running elsewhere, and a claim that could not be confirmed
+// is not used: both are failures to retry, since this caller sent nothing.
+func (j *RefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, error) {
+	if err := validRefreshKey(key); err != nil {
+		return false, err
+	}
+	claim, err := newPendingClaim()
+	if err != nil {
+		return false, &codex.RefreshPreSendError{Stage: "claim", Cause: err}
+	}
+	_, err = j.kv.CreateOnce(ctx, key, claim)
+	if err == nil {
+		j.won(key, claim)
+		return true, nil
+	}
+	if !errors.Is(err, ErrConflict) {
+		return false, j.notClaimed(key, claim, err)
+	}
+	for {
+		entry, err := j.kv.Get(ctx, key)
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, &codex.RefreshPreSendError{Stage: "claim", Cause: err}
+		}
+		if !bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) && !j.isUnconfirmed(key, entry.Value) {
+			if isPendingClaim(entry.Value) && time.Since(entry.Modified) < j.pendingGrace {
+				return false, &codex.RefreshPreSendError{Stage: "claim", Cause: errRefreshInProgress}
+			}
+			return false, nil
+		}
+		_, err = j.kv.Update(ctx, key, claim, entry.Revision)
+		if err == nil {
+			j.won(key, claim)
+			return true, nil
+		}
+		// A conflict means the entry just changed, possibly to released by this
+		// replica's own cleanup, so it is looked at again.
+		if !errors.Is(err, ErrConflict) {
+			return false, j.notClaimed(key, claim, err)
+		}
+	}
+}
+
+// RefreshRead returns the receipt, the pending marker for a claim without one,
+// or nil when the grant was never claimed or its claim was released.
+func (j *RefreshJournal) RefreshRead(ctx context.Context, key string) ([]byte, error) {
+	if err := validRefreshKey(key); err != nil {
+		return nil, err
+	}
+	entry, err := j.kv.Get(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) {
+		return nil, nil
+	}
+	if isPendingClaim(entry.Value) {
+		return []byte(codex.PendingRefreshReceipt), nil
+	}
+	return entry.Value, nil
+}
+
+// RefreshComplete saves the receipt over the pending claim. It fails when the
+// claim is missing or already completed, and never overwrites a receipt. While
+// the bucket is unavailable it keeps trying until ctx ends.
+func (j *RefreshJournal) RefreshComplete(ctx context.Context, key string, receipt []byte) error {
+	if err := validRefreshKey(key); err != nil {
+		return err
+	}
+	claim := j.heldClaim(key)
+	if claim == nil {
+		return fmt.Errorf("refresh receipt claim missing")
+	}
+	defer j.settled(key)
+	return untilRecorded(ctx, func() (bool, error) {
+		entry, err := j.kv.Get(ctx, key)
+		if errors.Is(err, ErrNotFound) {
+			return false, fmt.Errorf("refresh receipt claim missing")
+		}
+		if err != nil {
+			return true, err
+		}
+		if bytes.Equal(entry.Value, receipt) {
+			// An earlier attempt landed without its confirmation arriving.
+			return false, nil
+		}
+		if !bytes.Equal(entry.Value, claim) {
+			return false, fmt.Errorf("refresh receipt already completed")
+		}
+		if _, err := j.kv.Update(ctx, key, receipt, entry.Revision); err != nil {
+			return true, err
+		}
+		return false, nil
+	})
+}
+
+// RefreshRelease gives back the claim this process holds on a grant that was not
+// consumed, so the grant can be claimed again. It does nothing without a claim.
+// While the bucket is unavailable it keeps trying until ctx ends.
+func (j *RefreshJournal) RefreshRelease(ctx context.Context, key string) error {
+	if err := validRefreshKey(key); err != nil {
+		return err
+	}
+	claim := j.heldClaim(key)
+	if claim == nil {
+		return nil
+	}
+	defer j.settled(key)
+	return untilRecorded(ctx, func() (bool, error) {
+		entry, err := j.kv.Get(ctx, key)
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return true, err
+		}
+		if !bytes.Equal(entry.Value, claim) {
+			// An earlier attempt landed, and the grant may be claimed again already.
+			return false, nil
+		}
+		if _, err := j.kv.Update(ctx, key, []byte(releasedRefreshClaim), entry.Revision); err != nil {
+			return true, err
+		}
+		return false, nil
+	})
+}
