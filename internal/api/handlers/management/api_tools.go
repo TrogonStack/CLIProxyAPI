@@ -140,6 +140,7 @@ func (h *Handler) APICall(c *gin.Context) {
 	if reqHeaders == nil {
 		reqHeaders = map[string]string{}
 	}
+	sendsAuthToken := apiCallSendsAuthToken(reqHeaders)
 
 	var hostOverride string
 	var token string
@@ -234,7 +235,9 @@ func (h *Handler) APICall(c *gin.Context) {
 		return
 	}
 
-	h.releaseQuotaCooldownAfterUsage(c.Request.Context(), auth, quotaFence, method, hostOverride != "", parsedURL, resp.StatusCode, respBody)
+	if sendsAuthToken {
+		h.releaseQuotaCooldownAfterUsage(c.Request.Context(), auth, quotaFence, method, hostOverride != "", parsedURL, resp.StatusCode, respBody)
+	}
 
 	c.JSON(http.StatusOK, apiCallResponse{
 		StatusCode: resp.StatusCode,
