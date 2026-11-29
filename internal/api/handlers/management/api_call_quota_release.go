@@ -73,6 +73,24 @@ func (h *Handler) quotaReleaseFence(auth *coreauth.Auth) string {
 	return quotaCooldownFingerprint(current, time.Now())
 }
 
+// quotaCooldownRemaining reports how long the longest active quota cooldown of
+// an auth still lasts. It is zero when no quota cooldown is active.
+func quotaCooldownRemaining(auth *coreauth.Auth, now time.Time) time.Duration {
+	if auth == nil {
+		return 0
+	}
+	var longest time.Duration
+	for _, view := range coreauth.CooldownSnapshotForAuth(auth, now) {
+		if view.Reason != "credential_quota" && view.Reason != "quota" {
+			continue
+		}
+		if remaining := view.RetryAt.Sub(now); remaining > longest {
+			longest = remaining
+		}
+	}
+	return longest
+}
+
 // releaseQuotaCooldownAfterUsage clears a stale quota cooldown when a usage
 // endpoint response proves the credential has headroom. It never fails the
 // caller and never alters the api-call response.
@@ -80,36 +98,50 @@ func (h *Handler) releaseQuotaCooldownAfterUsage(ctx context.Context, auth *core
 	if h == nil || h.authManager == nil || auth == nil {
 		return
 	}
-	if method != http.MethodGet || status != http.StatusOK || hostOverridden {
+	if method != http.MethodGet || hostOverridden {
 		return
 	}
 	ep, ok := matchQuotaUsageEndpoint(target)
-	if !ok || !strings.EqualFold(strings.TrimSpace(auth.Provider), ep.Provider) {
+	if !ok {
 		return
+	}
+	h.releaseQuotaCooldownForEndpoint(ctx, auth, fence, ep, status, body)
+}
+
+// releaseQuotaCooldownForEndpoint is the single release path shared by the
+// api-call hook and the background checker. fence must have been captured
+// before the usage request was sent. It reports whether a cooldown was released.
+func (h *Handler) releaseQuotaCooldownForEndpoint(ctx context.Context, auth *coreauth.Auth, fence string, ep quotaUsageEndpoint, status int, body []byte) bool {
+	if h == nil || h.authManager == nil || auth == nil {
+		return false
+	}
+	if status != http.StatusOK || !strings.EqualFold(strings.TrimSpace(auth.Provider), ep.Provider) {
+		return false
 	}
 	entry := log.WithFields(log.Fields{"auth_index": auth.Index, "provider": ep.Provider})
 	if fence == "" {
 		entry.Debug("quota cooldown release skipped: no active quota cooldown before request")
-		return
+		return false
 	}
 	if !ep.HasHeadroom(body) {
 		entry.Debug("quota cooldown release skipped: headroom not proven")
-		return
+		return false
 	}
 	current, ok := h.authManager.GetByID(auth.ID)
 	if !ok {
-		return
+		return false
 	}
 	if quotaCooldownFingerprint(current, time.Now()) != fence {
 		entry.Debug("quota cooldown release skipped: cooldown state changed during request")
-		return
+		return false
 	}
 	_, models, errReset := h.authManager.ResetQuota(ctx, auth.ID)
 	if errReset != nil {
 		entry.WithError(errReset).Warn("failed to release quota cooldown after usage check")
-		return
+		return false
 	}
 	entry.WithField("models", models).Info("released quota cooldown after usage endpoint reported headroom")
+	return true
 }
 
 func parseUsageObject(body []byte) (map[string]any, bool) {

@@ -65,6 +65,10 @@ type Handler struct {
 	siwcCommitMu            sync.Mutex
 	v8AuthUploadMu          sync.Mutex
 	pluginLoginSaveMu       sync.Mutex
+	quotaChecker            *quotaUsageChecker
+	quotaCheckerMu          sync.Mutex
+	// quotaCheckWake nudges the background quota usage checker after a config reload.
+	quotaCheckWake chan struct{}
 }
 
 type configReloadSnapshot struct {
@@ -81,6 +85,7 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 		cfg:                 cfg.CloneForRuntime(),
 		configFilePath:      configFilePath,
 		failedAttempts:      make(map[string]*attemptInfo),
+		quotaCheckWake:      make(chan struct{}, 1),
 		authManager:         manager,
 		tokenStore:          sdkAuth.GetTokenStore(),
 		allowRemoteOverride: envSecret != "",
@@ -144,6 +149,7 @@ func (h *Handler) SetConfig(cfg *config.Config) {
 		prevSecretHash = h.cfg.RemoteManagement.SecretKey
 	}
 	h.cfg = cloned
+	h.wakeQuotaUsageChecker()
 	nextSecretHash := ""
 	if cloned != nil {
 		nextSecretHash = cloned.RemoteManagement.SecretKey
