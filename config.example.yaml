@@ -294,6 +294,13 @@ routing:
     # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
 
+    # Background check of provider usage endpoints for Claude and Codex credentials benched by a quota cooldown.
+    # When the usage endpoint proves every quota window still has capacity, the stale cooldown is released.
+    # Go duration string, for example "30m". Empty or "0" (default) disables the check.
+    # Values below 5m are raised to 5m. Credentials whose cooldown ends sooner than the interval are skipped.
+    # Not run when the home control plane is enabled. Changes apply on config reload.
+    quota-usage-check-interval: "0"
+
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/

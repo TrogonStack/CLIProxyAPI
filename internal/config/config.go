@@ -114,6 +114,11 @@ type Config struct {
 	// 0 keeps the legacy default cooldown. Negative values disable these cooldowns.
 	TransientErrorCooldownSeconds int `yaml:"transient-error-cooldown-seconds" json:"transient-error-cooldown-seconds"`
 
+	// QuotaUsageCheckInterval is a Go duration string (for example "30m") that enables a
+	// background check of provider usage endpoints for credentials benched by a quota cooldown.
+	// Empty or "0" disables the check. Values below MinQuotaUsageCheckInterval are raised to it.
+	QuotaUsageCheckInterval string `yaml:"quota-usage-check-interval" json:"quota-usage-check-interval"`
+
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh and manual refresh-all worker pool.
 	// When <= 0, the default worker count is used.
 	AuthAutoRefreshWorkers int `yaml:"auth-auto-refresh-workers" json:"auth-auto-refresh-workers"`
