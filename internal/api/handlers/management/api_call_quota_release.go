@@ -91,6 +91,32 @@ func quotaCooldownRemaining(auth *coreauth.Auth, now time.Time) time.Duration {
 	return longest
 }
 
+// apiCallSendsAuthToken reports whether the api-call request authorizes with the
+// selected credential's own token. Only then does the usage response describe
+// that credential, so a literal or missing Authorization header disables the
+// cooldown release.
+func apiCallSendsAuthToken(headers map[string]string) bool {
+	found := false
+	for key, value := range headers {
+		if !strings.EqualFold(strings.TrimSpace(key), "authorization") {
+			continue
+		}
+		if found || strings.TrimSpace(value) != "Bearer $TOKEN$" {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// claudeUsageWindowKeys are the window keys the management panel renders. A
+// known window whose value is neither null nor an object makes the response
+// unreadable as proof of headroom.
+var claudeUsageWindowKeys = map[string]struct{}{
+	"five_hour": {}, "seven_day": {}, "seven_day_oauth_apps": {}, "seven_day_opus": {},
+	"seven_day_sonnet": {}, "seven_day_cowork": {}, "iguana_necktie": {},
+}
+
 // releaseQuotaCooldownAfterUsage clears a stale quota cooldown when a usage
 // endpoint response proves the credential has headroom. It never fails the
 // caller and never alters the api-call response.
@@ -178,6 +204,9 @@ func claudeUsageHasHeadroom(body []byte) bool {
 		}
 		window, isObj := raw.(map[string]any)
 		if !isObj {
+			if _, known := claudeUsageWindowKeys[key]; known && raw != nil {
+				return false
+			}
 			continue
 		}
 		pct, present, valid := usagePercent(window, "utilization")

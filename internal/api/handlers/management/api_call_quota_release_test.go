@@ -25,7 +25,7 @@ func newQuotaReleaseHandler(t *testing.T, provider string) (*Handler, *coreauth.
 	t.Helper()
 	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
 	ctx := coreauth.WithSkipPersist(context.Background())
-	auth := &coreauth.Auth{ID: provider + ":oauth:quota-release", Provider: provider, Status: coreauth.StatusActive}
+	auth := &coreauth.Auth{ID: provider + ":oauth:quota-release", Provider: provider, Status: coreauth.StatusActive, Metadata: map[string]any{"access_token": "test-access-token"}}
 	if _, errReg := manager.Register(ctx, auth); errReg != nil {
 		t.Fatalf("Register: %v", errReg)
 	}
@@ -147,10 +147,13 @@ func TestAPICallReleasesQuotaCooldownEndToEnd(t *testing.T) {
 	tests := []struct {
 		name        string
 		upstream    string
+		header      map[string]string
 		wantCleared bool
 	}{
-		{name: "headroom", upstream: claudeUsageHeadroom, wantCleared: true},
-		{name: "exhausted", upstream: claudeUsageFull},
+		{name: "headroom", upstream: claudeUsageHeadroom, header: map[string]string{"Authorization": "Bearer $TOKEN$"}, wantCleared: true},
+		{name: "exhausted", upstream: claudeUsageFull, header: map[string]string{"Authorization": "Bearer $TOKEN$"}},
+		{name: "literal authorization is another credential", upstream: claudeUsageHeadroom, header: map[string]string{"Authorization": "Bearer other-credential"}},
+		{name: "no authorization", upstream: claudeUsageHeadroom},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,6 +188,7 @@ func TestAPICallReleasesQuotaCooldownEndToEnd(t *testing.T) {
 				"auth_index": listed[0].Index,
 				"method":     "GET",
 				"url":        upstream.URL + "/api/oauth/usage",
+				"header":     tc.header,
 			})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(payload)))
@@ -210,6 +214,49 @@ func TestAPICallReleasesQuotaCooldownEndToEnd(t *testing.T) {
 			}
 			if cooling := hasQuotaCooldown(manager, auth.ID); cooling == tc.wantCleared {
 				t.Fatalf("cooling = %v, wantCleared = %v", cooling, tc.wantCleared)
+			}
+		})
+	}
+}
+
+func TestAPICallSendsAuthToken(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers map[string]string
+		want    bool
+	}{
+		{name: "placeholder", headers: map[string]string{"Authorization": "Bearer $TOKEN$"}, want: true},
+		{name: "lowercase key", headers: map[string]string{"authorization": "Bearer $TOKEN$"}, want: true},
+		{name: "literal token", headers: map[string]string{"Authorization": "Bearer abc"}},
+		{name: "placeholder mixed with literal", headers: map[string]string{"Authorization": "Bearer abc$TOKEN$"}},
+		{name: "duplicate keys", headers: map[string]string{"Authorization": "Bearer $TOKEN$", "authorization": "Bearer abc"}},
+		{name: "missing", headers: map[string]string{"X-Api-Key": "$TOKEN$"}},
+		{name: "nil", headers: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := apiCallSendsAuthToken(tc.headers); got != tc.want {
+				t.Fatalf("apiCallSendsAuthToken = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClaudeUsageHasHeadroomRejectsMalformedKnownWindow(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "known window is a string", body: `{"five_hour":{"utilization":10},"seven_day":"invalid"}`},
+		{name: "known window is a number", body: `{"five_hour":{"utilization":10},"seven_day_opus":5}`},
+		{name: "known window is null", body: `{"five_hour":{"utilization":10},"seven_day":null}`, want: true},
+		{name: "unknown scalar field is ignored", body: `{"five_hour":{"utilization":10},"plan":"max"}`, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := claudeUsageHasHeadroom([]byte(tc.body)); got != tc.want {
+				t.Fatalf("claudeUsageHasHeadroom = %v, want %v", got, tc.want)
 			}
 		})
 	}
