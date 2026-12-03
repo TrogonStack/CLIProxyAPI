@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-#MISE description="Record the pull request number for the workflow_run handlers"
-set -euo pipefail
-mkdir -p "$RUNNER_TEMP/pr"
-printf '%s' "$PR_NUMBER" > "$RUNNER_TEMP/pr/number"
