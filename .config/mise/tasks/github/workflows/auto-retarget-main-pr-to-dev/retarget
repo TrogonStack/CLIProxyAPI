@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+#MISE description="Retarget a pull request from main to dev"
+set -euo pipefail
+source "$MISE_PROJECT_ROOT/.config/mise/lib/pr-event.sh"
+
+desired_base=dev
+pr="$(pr_event_open_pr "$RUNNER_TEMP/pr")"
+[[ -n "$pr" ]] || exit 0
+number="$(jq -r .number <<< "$pr")"
+base_ref="$(jq -r .base.ref <<< "$pr")"
+head_ref="$(jq -r .head.ref <<< "$pr")"
+
+if [[ "$base_ref" != "main" ]]; then
+  echo "PR #$number base is $base_ref; nothing to do."
+  exit 0
+fi
+if [[ "$head_ref" == "$desired_base" ]]; then
+  echo "PR #$number is $desired_base -> main; skipping retarget."
+  exit 0
+fi
+
+echo "Retargeting PR #$number base from $base_ref to $desired_base."
+if ! gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f base="$desired_base" > /dev/null; then
+  echo "::error::Failed to retarget PR #$number to $desired_base."
+  exit 1
+fi
+
+body="$(printf '%s\n' "This pull request targeted \`$base_ref\`." '' \
+  "The base branch has been automatically changed to \`$desired_base\`.")"
+gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$body" > /dev/null \
+  || echo "::warning::Failed to comment on PR #$number."
