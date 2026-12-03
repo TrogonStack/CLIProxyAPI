@@ -24,11 +24,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
-<<<<<<< HEAD
 	"github.com/gin-gonic/gin"
-=======
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
->>>>>>> refs/tags/v8.1.12
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"

@@ -964,8 +964,8 @@ func TestKimiExecutorExecuteResponsesStream_RouteRecordsFailureOnCleanEOFWithout
 	if !strings.Contains(body, `"delta":"kept"`) {
 		t.Fatalf("expected delivered delta in response body, got: %s", body)
 	}
-	if !strings.Contains(body, "event: error") {
-		t.Fatalf("expected SSE error event in response body, got: %s", body)
+	if !strings.Contains(body, "event: response.failed") {
+		t.Fatalf("expected response.failed event in response body, got: %s", body)
 	}
 
 	results := hook.snapshot()

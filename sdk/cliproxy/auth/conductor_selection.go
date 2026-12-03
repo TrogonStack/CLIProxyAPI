@@ -136,14 +136,11 @@ func credentialPolicyFromContext(ctx context.Context) string {
 }
 
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
-<<<<<<< HEAD
 	eligibility := authSelectionEligibility{
+		decisions:        opts.SourceFormat == translator.FormatOpenAIDecisions,
 		disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata),
 		allowedAuths:     allowedAuthsForRequest(ctx, opts.Metadata),
 	}
-=======
-	eligibility := authSelectionEligibility{decisions: opts.SourceFormat == translator.FormatOpenAIDecisions, disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
->>>>>>> refs/tags/v8.1.12
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
@@ -161,12 +158,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if e.credentialPolicy != "" && !credentialPolicyAllows(e.credentialPolicy, auth) {
 		return false
 	}
-<<<<<<< HEAD
 	if e.allowedAuths != nil && !authMatchesAllowedSet(e.allowedAuths, auth) {
 		return false
 	}
-	return !e.disallowFreeAuth || !isFreeCodexAuth(auth)
-=======
 	if e.disallowFreeAuth && isFreeCodexAuth(auth) {
 		return false
 	}
@@ -188,7 +182,6 @@ func (e authSelectionEligibility) noCandidateError(tried map[string]struct{}) er
 		return &Error{Code: "model_not_found", Message: "no eligible Copilot account supports /v1/decisions for the requested model", HTTPStatus: http.StatusNotFound}
 	}
 	return &Error{Code: "auth_not_found", Message: "no auth available"}
->>>>>>> refs/tags/v8.1.12
 }
 
 func (m *Manager) syncSchedulerFromSnapshot(auths []*Auth) {

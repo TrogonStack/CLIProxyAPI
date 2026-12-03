@@ -626,7 +626,7 @@ func TestForwardResponsesStreamUsesResponseFailedForCodexHeadersWithCustomOrigin
 				"X-Codex-Window-Id":     "   ",
 				"X-Codex-Turn-Metadata": "\t",
 			},
-			wantFailedEvt: false,
+			wantFailedEvt: true,
 		},
 		{
 			name: "custom originator without codex headers",
@@ -634,7 +634,7 @@ func TestForwardResponsesStreamUsesResponseFailedForCodexHeadersWithCustomOrigin
 				"Originator": customOriginator,
 				"User-Agent": customUserAgent,
 			},
-			wantFailedEvt: false,
+			wantFailedEvt: true,
 		},
 	}
 
