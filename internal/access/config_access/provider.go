@@ -135,18 +135,14 @@ func compileEmails(matchers []sdkconfig.EmailMatcher) *sdkaccess.EmailBinding {
 	if len(matchers) == 0 {
 		return nil
 	}
-	var domains, equals []string
+	rules := make([]sdkaccess.EmailRule, 0, len(matchers))
 	for _, matcher := range matchers {
 		if matcher.Validate() != nil {
 			continue
 		}
-		if strings.TrimSpace(matcher.Domain) != "" {
-			domains = append(domains, matcher.Domain)
-		} else {
-			equals = append(equals, matcher.Equals)
-		}
+		rules = append(rules, sdkaccess.EmailRule{Domain: matcher.Domain, Equals: matcher.Equals, Providers: matcher.Providers})
 	}
-	if binding := sdkaccess.NewEmailBinding(domains, equals); binding != nil {
+	if binding := sdkaccess.NewEmailBindingFromRules(rules); binding != nil {
 		return binding
 	}
 	return sdkaccess.DenyAllEmails()

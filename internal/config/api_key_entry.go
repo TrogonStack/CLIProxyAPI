@@ -30,7 +30,7 @@ type APIKeyEntry struct {
 	Emails []EmailMatcher `yaml:"emails,omitempty" json:"emails,omitempty"`
 }
 
-// EmailMatcher matches a credential account email. Exactly one field is set.
+// EmailMatcher matches a credential account email. Exactly one of Domain or Equals is set.
 // Comparison is case-insensitive.
 type EmailMatcher struct {
 	// Domain matches any address whose part after the last "@" equals it
@@ -38,6 +38,9 @@ type EmailMatcher struct {
 	Domain string `yaml:"domain,omitempty" json:"domain,omitempty"`
 	// Equals matches one full address.
 	Equals string `yaml:"equals,omitempty" json:"equals,omitempty"`
+	// Providers limits the matcher to credentials of these providers (for example
+	// "codex"). Empty means any provider. Comparison is case-insensitive.
+	Providers []string `yaml:"providers,omitempty" json:"providers,omitempty"`
 }
 
 // Validate rejects a matcher that is empty, sets both fields, or is malformed.
@@ -52,6 +55,11 @@ func (m EmailMatcher) Validate() error {
 		return fmt.Errorf("api-keys emails domain %q must not contain @", m.Domain)
 	case equals != "" && strings.Count(equals, "@") != 1:
 		return fmt.Errorf("api-keys emails equals %q must be a full address", m.Equals)
+	}
+	for _, provider := range m.Providers {
+		if strings.TrimSpace(provider) == "" {
+			return fmt.Errorf("api-keys emails item has an empty providers item")
+		}
 	}
 	return nil
 }

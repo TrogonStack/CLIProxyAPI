@@ -3437,7 +3437,7 @@ func (s *authRefSet) matches(auth *Auth) bool {
 			return true
 		}
 	}
-	return s.emails != nil && s.emails.Matches(authEmail(auth))
+	return s.emails != nil && s.emails.Matches(auth.Provider, authEmail(auth))
 }
 
 // authEmail returns the account email recorded in the credential metadata, falling back
