@@ -13,13 +13,14 @@ import (
 func (h *BaseAPIHandler) AvailableModelsForRequest(c *gin.Context, handlerType string) []map[string]any {
 	modelRegistry := registry.GetGlobalRegistry()
 	refs := allowedAuthsFromGin(c)
-	if len(refs) == 0 {
+	emails := sdkaccess.AllowedEmailsFromGin(c)
+	if len(refs) == 0 && emails == nil {
 		return modelRegistry.GetAvailableModels(handlerType)
 	}
 	if h == nil || h.AuthManager == nil || h.AuthManager.HomeEnabled() {
 		return []map[string]any{}
 	}
-	return modelRegistry.GetAvailableModelsForClients(handlerType, h.AuthManager.AllowedAuthIDs(refs))
+	return modelRegistry.GetAvailableModelsForClients(handlerType, h.AuthManager.AllowedAuthIDsFor(refs, emails))
 }
 
 // PublishAllowedAuthIDs records on c the credential IDs the request's client key may use,
@@ -31,13 +32,14 @@ func (h *BaseAPIHandler) PublishAllowedAuthIDs(c *gin.Context) {
 		return
 	}
 	refs := allowedAuthsFromGin(c)
-	if len(refs) == 0 {
+	emails := sdkaccess.AllowedEmailsFromGin(c)
+	if len(refs) == 0 && emails == nil {
 		c.Set(sdkaccess.AllowedAuthIDsContextKey, nil)
 		return
 	}
 	ids := []string{}
 	if h != nil && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
-		for id := range h.AuthManager.AllowedAuthIDs(refs) {
+		for id := range h.AuthManager.AllowedAuthIDsFor(refs, emails) {
 			ids = append(ids, id)
 		}
 	}

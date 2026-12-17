@@ -10,6 +10,9 @@ type SDKConfig = internalconfig.SDKConfig
 
 type APIKeyEntry = internalconfig.APIKeyEntry
 
+// EmailMatcher binds a client API key to credentials by account email.
+type EmailMatcher = internalconfig.EmailMatcher
+
 type Config = internalconfig.Config
 
 type ModelCatalogs = internalconfig.ModelCatalogs

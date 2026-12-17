@@ -32,7 +32,14 @@ type provider struct {
 	name string
 	// keys maps each accepted key to the credentials it is bound to. A nil
 	// value means the key is unrestricted.
-	keys map[string][]string
+	keys map[string]binding
+}
+
+// binding is the compiled restriction of one key, built once when the provider is
+// created so a request never re-parses the configuration.
+type binding struct {
+	auths  []string
+	emails *sdkaccess.EmailBinding
 }
 
 func newProvider(name string, keys []sdkconfig.APIKeyEntry) *provider {
@@ -40,9 +47,9 @@ func newProvider(name string, keys []sdkconfig.APIKeyEntry) *provider {
 	if providerName == "" {
 		providerName = sdkaccess.DefaultAccessProviderName
 	}
-	keySet := make(map[string][]string, len(keys))
+	keySet := make(map[string]binding, len(keys))
 	for _, entry := range keys {
-		keySet[entry.Key] = entry.Auths
+		keySet[entry.Key] = binding{auths: entry.Auths, emails: compileEmails(entry.Emails)}
 	}
 	return &provider{name: providerName, keys: keySet}
 }
@@ -91,11 +98,12 @@ func (p *provider) Authenticate(_ context.Context, r *http.Request) (*sdkaccess.
 		if candidate.value == "" {
 			continue
 		}
-		if auths, ok := p.keys[candidate.value]; ok {
+		if bound, ok := p.keys[candidate.value]; ok {
 			return &sdkaccess.Result{
-				Provider:     p.Identifier(),
-				Principal:    candidate.value,
-				AllowedAuths: append([]string(nil), auths...),
+				Provider:      p.Identifier(),
+				Principal:     candidate.value,
+				AllowedAuths:  append([]string(nil), bound.auths...),
+				AllowedEmails: bound.emails,
 				Metadata: map[string]string{
 					"source": candidate.source,
 				},
@@ -118,6 +126,30 @@ func extractBearerToken(header string) string {
 		return header
 	}
 	return strings.TrimSpace(parts[1])
+}
+
+// compileEmails compiles the email matchers of a key. A malformed matcher is skipped, and
+// a key whose matchers are all malformed keeps an empty binding, so it stays bound to
+// nothing instead of becoming unrestricted.
+func compileEmails(matchers []sdkconfig.EmailMatcher) *sdkaccess.EmailBinding {
+	if len(matchers) == 0 {
+		return nil
+	}
+	var domains, equals []string
+	for _, matcher := range matchers {
+		if matcher.Validate() != nil {
+			continue
+		}
+		if matcher.Domain != "" {
+			domains = append(domains, matcher.Domain)
+		} else {
+			equals = append(equals, matcher.Equals)
+		}
+	}
+	if binding := sdkaccess.NewEmailBinding(domains, equals); binding != nil {
+		return binding
+	}
+	return sdkaccess.DenyAllEmails()
 }
 
 // blockedAuthRef is a restriction item that matches no credential. A bound key
@@ -148,16 +180,21 @@ func normalizeKeys(keys []sdkconfig.APIKeyEntry) []sdkconfig.APIKeyEntry {
 					auths = append(auths, trimmedRef)
 				}
 			}
-			if len(auths) == 0 {
+			if len(auths) == 0 && len(entry.Emails) == 0 {
 				auths = []string{blockedAuthRef}
 			}
 		}
 		if at, exists := index[trimmedKey]; exists {
-			normalized[at].Auths = intersectAuths(normalized[at].Auths, auths)
+			previous := normalized[at]
+			if len(previous.Emails) > 0 || len(entry.Emails) > 0 {
+				normalized[at] = mergeEmailCopies(previous, sdkconfig.APIKeyEntry{Key: trimmedKey, Auths: auths, Emails: entry.Emails})
+				continue
+			}
+			normalized[at].Auths = intersectAuths(previous.Auths, auths)
 			continue
 		}
 		index[trimmedKey] = len(normalized)
-		normalized = append(normalized, sdkconfig.APIKeyEntry{Key: trimmedKey, Auths: auths})
+		normalized = append(normalized, sdkconfig.APIKeyEntry{Key: trimmedKey, Auths: auths, Emails: entry.Emails})
 	}
 	if len(normalized) == 0 {
 		return nil
@@ -188,4 +225,18 @@ func intersectAuths(a, b []string) []string {
 		return []string{blockedAuthRef}
 	}
 	return out
+}
+
+// mergeEmailCopies combines two copies of one key when an email binding is involved. The
+// intersection of an auths-or-emails union is not expressible as one binding, so two
+// bound copies fail closed to a key bound to nothing; a bound copy still outweighs an
+// unrestricted one.
+func mergeEmailCopies(a, b sdkconfig.APIKeyEntry) sdkconfig.APIKeyEntry {
+	switch {
+	case !a.Bound() && a.Auths == nil:
+		return b
+	case !b.Bound() && b.Auths == nil:
+		return a
+	}
+	return sdkconfig.APIKeyEntry{Key: a.Key, Auths: []string{blockedAuthRef}}
 }

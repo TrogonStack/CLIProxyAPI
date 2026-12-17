@@ -208,8 +208,8 @@ func (h *Handler) HandleModels(c *gin.Context) {
 			return
 		}
 	} else {
-		if refs := sdkaccess.AllowedAuthsFromGin(c); len(refs) > 0 {
-			inputs = h.modelInputsForAllowedAuths(refs)
+		if refs, emails := sdkaccess.AllowedAuthsFromGin(c), sdkaccess.AllowedEmailsFromGin(c); len(refs) > 0 || emails != nil {
+			inputs = h.modelInputsForAllowedAuths(refs, emails)
 		} else {
 			inputs = ModelInputsFromGlobalRegistry(registry.GetGlobalRegistry())
 		}
@@ -1274,9 +1274,9 @@ func minPositive(a, b int) int {
 
 // modelInputsForAllowedAuths builds the catalog from the credentials a bound client key
 // may use only; models, capabilities and routes of every other credential stay out.
-func (h *Handler) modelInputsForAllowedAuths(refs []string) []ModelInput {
+func (h *Handler) modelInputsForAllowedAuths(refs []string, emails *sdkaccess.EmailBinding) []ModelInput {
 	if h == nil || h.authManager == nil {
 		return nil
 	}
-	return ModelInputsForClients(registry.GetGlobalRegistry(), h.authManager.AllowedAuthIDs(refs))
+	return ModelInputsForClients(registry.GetGlobalRegistry(), h.authManager.AllowedAuthIDsFor(refs, emails))
 }

@@ -381,3 +381,107 @@ func TestAllowedAuthsSessionAffinityBindingFromAnyKeyNeverLeaksIntoABoundSet(t *
 		}
 	}
 }
+
+func TestAuthAllowedByBindingEmails(t *testing.T) {
+	withEmail := func(id, email string) *Auth {
+		return &Auth{ID: id, FileName: id + ".json", Metadata: map[string]any{"email": email}}
+	}
+	plain := withEmail("c1", "alice@example.com")
+	alias := withEmail("c2", "alice+team1@example.com")
+	upper := withEmail("c3", "Alice@Example.COM")
+	lookalike := withEmail("c4", "alice@evilexample.com")
+	subdomain := withEmail("c5", "alice@sub.example.com")
+	other := withEmail("c6", "bob@example.org")
+	attrOnly := &Auth{ID: "c7", FileName: "c7.json", Attributes: map[string]string{"email": "carol@example.com"}}
+	noEmail := &Auth{ID: "c8", FileName: "c8.json"}
+
+	domain := sdkaccess.NewEmailBinding([]string{"example.com"}, nil)
+	upperDomain := sdkaccess.NewEmailBinding([]string{" Example.COM "}, nil)
+	equals := sdkaccess.NewEmailBinding(nil, []string{"bob@example.org"})
+	both := sdkaccess.NewEmailBinding([]string{"example.com"}, []string{"bob@example.org"})
+
+	tests := []struct {
+		name   string
+		auth   *Auth
+		refs   []string
+		emails *sdkaccess.EmailBinding
+		want   bool
+	}{
+		{"domain matches plain address", plain, nil, domain, true},
+		{"domain matches plus alias", alias, nil, domain, true},
+		{"domain is case insensitive on both sides", upper, nil, upperDomain, true},
+		{"lookalike domain rejected", lookalike, nil, domain, false},
+		{"subdomain not matched by parent domain", subdomain, nil, domain, false},
+		{"domain does not match other domain", other, nil, domain, false},
+		{"email read from attributes", attrOnly, nil, domain, true},
+		{"equals matches full address", other, nil, equals, true},
+		{"equals does not match another address", plain, nil, equals, false},
+		{"equals is case insensitive", withEmail("c9", "BOB@EXAMPLE.ORG"), nil, equals, true},
+		{"equals does not match alias", withEmail("c10", "bob+x@example.org"), nil, equals, false},
+		{"credential without email never matches domain", noEmail, nil, domain, false},
+		{"credential without email never matches equals", noEmail, nil, equals, false},
+		{"exact auths still work", noEmail, []string{"c8.json"}, nil, true},
+		{"exact id still works", noEmail, []string{"c8"}, nil, true},
+		{"auths item plus emails: auths path", noEmail, []string{"c8.json"}, domain, true},
+		{"auths item plus emails: email path", plain, []string{"c8.json"}, domain, true},
+		{"auths item plus emails: neither", other, []string{"c8.json"}, domain, false},
+		{"both matcher kinds", other, nil, both, true},
+		{"a glob character is not a pattern", noEmail, []string{"c*"}, nil, false},
+		{"deny-all binding matches nothing", plain, nil, sdkaccess.DenyAllEmails(), false},
+		{"no restriction allows everything", noEmail, nil, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AuthAllowedByBinding(tt.auth, tt.refs, tt.emails); got != tt.want {
+				t.Fatalf("AuthAllowedByBinding = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestManagerAllowedAuthIDsForEmails(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	for _, a := range []*Auth{
+		{ID: "one", FileName: "one.json", Metadata: map[string]any{"email": "a+x@example.com"}},
+		{ID: "two", FileName: "two.json", Metadata: map[string]any{"email": "b@example.org"}},
+		{ID: "three", FileName: "three.json"},
+	} {
+		if _, err := manager.Register(WithSkipPersist(context.Background()), a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	domain := sdkaccess.NewEmailBinding([]string{"example.com"}, nil)
+	if got := manager.AllowedAuthIDsFor(nil, domain); len(got) != 1 {
+		t.Fatalf("domain binding resolved %v, want only one", got)
+	}
+	got := manager.AllowedAuthIDsFor([]string{"three.json"}, domain)
+	if _, ok := got["one"]; !ok || len(got) != 2 {
+		t.Fatalf("auths plus emails resolved %v, want one and three", got)
+	}
+	if got := manager.AllowedAuthIDsFor(nil, sdkaccess.DenyAllEmails()); len(got) != 0 {
+		t.Fatalf("deny-all resolved %v", got)
+	}
+}
+
+func TestAllowedAuthsMetadataCarriesEmailBinding(t *testing.T) {
+	auth := &Auth{ID: "x", FileName: "x.json", Metadata: map[string]any{"email": "a@example.com"}}
+	meta := map[string]any{cliproxyexecutor.AllowedEmailsMetadataKey: sdkaccess.NewEmailBinding([]string{"example.com"}, nil)}
+	if set := allowedAuthsFromMetadata(meta); set == nil || !set.matches(auth) {
+		t.Fatal("email-only restriction should allow the matching credential")
+	}
+	if set := allowedAuthsFromMetadata(map[string]any{cliproxyexecutor.AllowedEmailsMetadataKey: "garbage"}); set == nil || set.matches(auth) {
+		t.Fatal("an unreadable email restriction must fail closed")
+	}
+}
+
+func BenchmarkAuthRefSetMatches(b *testing.B) {
+	emails := sdkaccess.NewEmailBinding([]string{"example.com", "example.org"}, []string{"someone@example.net"})
+	set := newAuthRefSet([]string{"claude-team.json", "codex-team.json"}, emails)
+	auth := &Auth{ID: "codex-1", FileName: "codex-1.json", Metadata: map[string]any{"email": "Alice+Team1@Example.com"}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if !set.matches(auth) {
+			b.Fatal("expected a match")
+		}
+	}
+}

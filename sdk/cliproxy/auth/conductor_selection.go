@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -112,7 +113,7 @@ type authSelectionEligibility struct {
 	disallowFreeAuth bool
 	// allowedAuths restricts selection to credentials whose ID or file name is in
 	// the set. A nil set means no restriction; a non-nil empty set allows nothing.
-	allowedAuths map[string]struct{}
+	allowedAuths *authRefSet
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -153,7 +154,7 @@ func (e authSelectionEligibility) allows(auth *Auth) bool {
 	if e.credentialPolicy != "" && !credentialPolicyAllows(e.credentialPolicy, auth) {
 		return false
 	}
-	if e.allowedAuths != nil && !authMatchesAllowedSet(e.allowedAuths, auth) {
+	if e.allowedAuths != nil && !e.allowedAuths.matches(auth) {
 		return false
 	}
 	return !e.disallowFreeAuth || !isFreeCodexAuth(auth)
@@ -2111,20 +2112,21 @@ func (m *Manager) List() []*Auth {
 // AllowedAuthIDs resolves client-key credential references (credential IDs or file names)
 // to the IDs of the credentials currently registered. The result is never nil.
 func (m *Manager) AllowedAuthIDs(refs []string) map[string]struct{} {
-	set := make(map[string]struct{}, len(refs))
-	for _, ref := range refs {
-		if trimmed := strings.TrimSpace(ref); trimmed != "" {
-			set[trimmed] = struct{}{}
-		}
-	}
+	return m.AllowedAuthIDsFor(refs, nil)
+}
+
+// AllowedAuthIDsFor is AllowedAuthIDs for a restriction that also carries an account
+// email binding. The result is never nil.
+func (m *Manager) AllowedAuthIDsFor(refs []string, emails *sdkaccess.EmailBinding) map[string]struct{} {
+	set := newAuthRefSet(refs, emails)
 	ids := make(map[string]struct{})
-	if m == nil || len(set) == 0 {
+	if m == nil || set == nil || (len(set.exact) == 0 && set.emails == nil) {
 		return ids
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for id, auth := range m.auths {
-		if authMatchesAllowedSet(set, auth) {
+		if set.matches(auth) {
 			ids[id] = struct{}{}
 		}
 	}

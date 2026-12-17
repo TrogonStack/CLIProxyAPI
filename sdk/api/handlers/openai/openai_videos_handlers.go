@@ -1066,7 +1066,7 @@ func (h *OpenAIAPIHandler) videoContentDownloadAuth(c *gin.Context) *coreauth.Au
 	if !ok {
 		return nil
 	}
-	if !coreauth.AuthAllowedByRefs(auth, sdkaccess.AllowedAuthsFromGin(c)) {
+	if !coreauth.AuthAllowedByBinding(auth, sdkaccess.AllowedAuthsFromGin(c), sdkaccess.AllowedEmailsFromGin(c)) {
 		return nil
 	}
 	return auth

@@ -384,6 +384,9 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if allowedAuths := AllowedAuthsFromContext(ctx); len(allowedAuths) > 0 {
 		meta[coreexecutor.AllowedAuthsMetadataKey] = allowedAuths
 	}
+	if emails := AllowedEmailsFromContext(ctx); emails != nil {
+		meta[coreexecutor.AllowedEmailsMetadataKey] = emails
+	}
 	return meta
 }
 
@@ -398,6 +401,19 @@ func AllowedAuthsFromContext(ctx context.Context) []string {
 		return nil
 	}
 	return allowedAuthsFromGin(ginCtx)
+}
+
+// AllowedEmailsFromContext returns the compiled account email restriction of the
+// authenticated client key carried by the gin context in ctx, or nil.
+func AllowedEmailsFromContext(ctx context.Context) *sdkaccess.EmailBinding {
+	if ctx == nil {
+		return nil
+	}
+	ginCtx, ok := ctx.Value("gin").(*gin.Context)
+	if !ok || ginCtx == nil {
+		return nil
+	}
+	return sdkaccess.AllowedEmailsFromGin(ginCtx)
 }
 
 func allowedAuthsFromGin(c *gin.Context) []string { return sdkaccess.AllowedAuthsFromGin(c) }
