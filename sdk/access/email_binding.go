@@ -61,7 +61,7 @@ func NewEmailBinding(domains, equals []string) *EmailBinding {
 }
 
 // NewEmailBindingFromRules compiles rules, trimmed and lowercased. Blank matchers are
-// ignored and blank providers are dropped. Rules naming the same domain or address are
+// ignored and blank providers are dropped (a list of only blanks matches no provider). Rules naming the same domain or address are
 // merged: any rule without providers makes the matcher apply to every provider, otherwise
 // the providers are unioned. It returns nil when there are no rules.
 func NewEmailBindingFromRules(rules []EmailRule) *EmailBinding {
@@ -84,13 +84,16 @@ func NewEmailBindingFromRules(rules []EmailRule) *EmailBinding {
 	return b
 }
 
+// compileProviders returns nil (any provider) only for an omitted list. A list whose
+// entries are all blank compiles to an empty set, which matches no provider, so a
+// restriction never widens to every provider.
 func compileProviders(list []string) providerSet {
-	var set providerSet
+	if len(list) == 0 {
+		return nil
+	}
+	set := make(providerSet, len(list))
 	for _, provider := range list {
 		if p := strings.ToLower(strings.TrimSpace(provider)); p != "" {
-			if set == nil {
-				set = providerSet{}
-			}
 			set[p] = struct{}{}
 		}
 	}

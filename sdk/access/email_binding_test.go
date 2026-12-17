@@ -97,3 +97,14 @@ func TestEmailBindingEqualIncludesProviders(t *testing.T) {
 		t.Fatal("Equal must compare providers")
 	}
 }
+
+func TestEmailBindingBlankOnlyProvidersMatchNothing(t *testing.T) {
+	b := NewEmailBindingFromRules([]EmailRule{{Domain: "example.com", Providers: []string{" "}}, {Equals: "bob@example.org", Providers: []string{""}}})
+	if b.Matches("claude", "a@example.com") || b.Matches("codex", "bob@example.org") {
+		t.Fatal("a provider list of only blanks must not widen to every provider")
+	}
+	merged := NewEmailBindingFromRules([]EmailRule{{Domain: "example.com", Providers: []string{"codex"}}, {Domain: "example.com", Providers: []string{" "}}})
+	if !merged.Matches("codex", "a@example.com") || merged.Matches("claude", "a@example.com") {
+		t.Fatal("a blank-only duplicate must not remove a provider restriction")
+	}
+}
