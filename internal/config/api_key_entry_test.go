@@ -230,13 +230,13 @@ func TestLoadConfigRejectsDuplicateAPIKeys(t *testing.T) {
 }
 
 func TestAPIKeyEntryEmailsRoundTrip(t *testing.T) {
-	data := "api-keys:\n  - key: team\n    auths: [claude-team.json]\n    emails:\n      - domain: example.com\n      - equals: someone@example.org\n  - key: emails-only\n    emails:\n      - domain: example.com\n"
+	data := "api-keys:\n  - key: team\n    auths: [claude-team.json]\n    emails:\n      - domain: example.com\n        providers: [codex, xai]\n      - equals: someone@example.org\n  - key: emails-only\n    emails:\n      - domain: example.com\n"
 	var cfg SDKConfig
 	if err := yaml.Unmarshal([]byte(data), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	want := []APIKeyEntry{
-		{Key: "team", Auths: []string{"claude-team.json"}, Emails: []EmailMatcher{{Domain: "example.com"}, {Equals: "someone@example.org"}}},
+		{Key: "team", Auths: []string{"claude-team.json"}, Emails: []EmailMatcher{{Domain: "example.com", Providers: []string{"codex", "xai"}}, {Equals: "someone@example.org"}}},
 		{Key: "emails-only", Emails: []EmailMatcher{{Domain: "example.com"}}},
 	}
 	if !reflect.DeepEqual(cfg.APIKeys, want) {
@@ -287,6 +287,7 @@ func TestAPIKeyEmailsValidation(t *testing.T) {
 		"both set":             {Key: "k", Emails: []EmailMatcher{{Domain: "example.com", Equals: "a@example.com"}}},
 		"neither set":          {Key: "k", Emails: []EmailMatcher{{}}},
 		"domain with at":       {Key: "k", Emails: []EmailMatcher{{Domain: "a@example.com"}}},
+		"blank provider":       {Key: "k", Emails: []EmailMatcher{{Domain: "example.com", Providers: []string{"codex", " "}}}},
 	} {
 		t.Run("validate "+name, func(t *testing.T) {
 			cfg := SDKConfig{APIKeys: []APIKeyEntry{entry}}
@@ -295,7 +296,7 @@ func TestAPIKeyEmailsValidation(t *testing.T) {
 			}
 		})
 	}
-	good := SDKConfig{APIKeys: []APIKeyEntry{{Key: "k", Emails: []EmailMatcher{{Domain: "Example.com"}, {Equals: "a@example.org"}}}}}
+	good := SDKConfig{APIKeys: []APIKeyEntry{{Key: "k", Emails: []EmailMatcher{{Domain: "Example.com", Providers: []string{"codex"}}, {Equals: "a@example.org"}}}}}
 	if err := good.ValidateAPIKeys(); err != nil {
 		t.Fatal(err)
 	}

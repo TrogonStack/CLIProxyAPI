@@ -155,7 +155,9 @@ access:
     # `@` equals it, `+` aliases included, subdomains and lookalike domains do not match)
     # or `equals` (one full address). Both compare case-insensitively. A credential with
     # no email never matches. A credential is allowed when it matches any `auths` item or
-    # any `emails` item. An empty or malformed `emails` item is rejected at load. Credentials declared in this file (for example
+    # any `emails` item. An item may also list `providers` (for example `[codex, xai]`) to
+    # match only credentials of those providers; omitted or empty means any provider, so a
+    # person with logins on several providers is not pulled in wholesale. An empty or malformed `emails` item is rejected at load. Credentials declared in this file (for example
     # codex-api-key entries) have generated IDs and are matched by ID only. An empty
     # `auths` list is rejected, unknown fields (anything but `key`, `auths` and `emails`) are rejected,
     # and a key listed twice is a config error, so a binding is never dropped silently.
@@ -174,6 +176,7 @@ access:
     #   emails:
     #     - domain: "example.com"
     #     - equals: "someone@example.org"
+    #       providers: ["codex", "xai"]
 
 # Optional credential concurrency and observation contracts.
 

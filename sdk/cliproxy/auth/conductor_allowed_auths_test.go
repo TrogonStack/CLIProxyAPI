@@ -400,6 +400,8 @@ func TestAuthAllowedByBindingEmails(t *testing.T) {
 	equals := sdkaccess.NewEmailBinding(nil, []string{"bob@example.org"})
 	both := sdkaccess.NewEmailBinding([]string{"example.com"}, []string{"bob@example.org"})
 
+	scoped := sdkaccess.NewEmailBindingFromRules([]sdkaccess.EmailRule{{Equals: "alice@example.com", Providers: []string{"codex"}}})
+
 	tests := []struct {
 		name   string
 		auth   *Auth
@@ -429,6 +431,9 @@ func TestAuthAllowedByBindingEmails(t *testing.T) {
 		{"a glob character is not a pattern", noEmail, []string{"c*"}, nil, false},
 		{"deny-all binding matches nothing", plain, nil, sdkaccess.DenyAllEmails(), false},
 		{"no restriction allows everything", noEmail, nil, nil, true},
+		{"providers scope: matching provider", withProvider(plain, "codex"), nil, scoped, true},
+		{"providers scope: other provider with same email is denied", withProvider(plain, "claude"), nil, scoped, false},
+		{"providers scope does not block exact auths", withProvider(plain, "claude"), []string{"c1.json"}, scoped, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -483,5 +488,34 @@ func BenchmarkAuthRefSetMatches(b *testing.B) {
 		if !set.matches(auth) {
 			b.Fatal("expected a match")
 		}
+	}
+}
+
+func withProvider(a *Auth, provider string) *Auth {
+	clone := *a
+	clone.Provider = provider
+	return &clone
+}
+
+func TestManagerAllowedAuthIDsForScopedEmailsExcludesOtherProviders(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	for _, a := range []*Auth{
+		{ID: "codex-1", Provider: "codex", FileName: "codex-1.json", Metadata: map[string]any{"email": "alice@example.com"}},
+		{ID: "claude-1", Provider: "claude", FileName: "claude-1.json", Metadata: map[string]any{"email": "alice@example.com"}},
+	} {
+		if _, err := manager.Register(WithSkipPersist(context.Background()), a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scoped := sdkaccess.NewEmailBindingFromRules([]sdkaccess.EmailRule{{Equals: "alice@example.com", Providers: []string{"codex"}}})
+	got := manager.AllowedAuthIDsFor(nil, scoped)
+	if _, ok := got["codex-1"]; !ok || len(got) != 1 {
+		t.Fatalf("scoped binding resolved %v, want only codex-1", got)
+	}
+	meta := map[string]any{cliproxyexecutor.AllowedEmailsMetadataKey: scoped}
+	set := allowedAuthsFromMetadata(meta)
+	claude, _ := manager.GetByID("claude-1")
+	if set == nil || set.matches(claude) {
+		t.Fatal("a key bound to codex by email must not use a claude credential with the same email")
 	}
 }

@@ -111,7 +111,7 @@ func TestProviderCompilesEmailBindingOnce(t *testing.T) {
 	if first.AllowedEmails == nil || first.AllowedEmails != second.AllowedEmails {
 		t.Fatal("the compiled binding must be shared across requests")
 	}
-	if !first.AllowedEmails.Matches("a+b@example.com") || !first.AllowedEmails.Matches("someone@example.org") || first.AllowedEmails.Matches("a@sub.example.com") {
+	if !first.AllowedEmails.Matches("codex", "a+b@example.com") || !first.AllowedEmails.Matches("codex", "someone@example.org") || first.AllowedEmails.Matches("codex", "a@sub.example.com") {
 		t.Fatal("compiled binding does not match as configured")
 	}
 	if got := first.AllowedAuths; !reflect.DeepEqual(got, []string{"claude-team.json"}) {
@@ -131,7 +131,7 @@ func TestProviderEmailsOnlyKeyIsBoundAndMalformedFailsClosed(t *testing.T) {
 		t.Fatalf("emails-only key = %#v", r)
 	}
 	broken := authenticateResult(t, p, "broken")
-	if broken.AllowedEmails == nil || broken.AllowedEmails.Matches("a@example.com") {
+	if broken.AllowedEmails == nil || broken.AllowedEmails.Matches("codex", "a@example.com") {
 		t.Fatal("a key whose matchers are all malformed must stay bound to nothing")
 	}
 }
@@ -140,7 +140,7 @@ func TestProviderBlankDomainFallsBackToEquals(t *testing.T) {
 	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{
 		{Key: "exact", Emails: []sdkconfig.EmailMatcher{{Domain: " ", Equals: "someone@example.org"}}},
 	}))
-	if r := authenticateResult(t, p, "exact"); r.AllowedEmails == nil || !r.AllowedEmails.Matches("someone@example.org") {
+	if r := authenticateResult(t, p, "exact"); r.AllowedEmails == nil || !r.AllowedEmails.Matches("codex", "someone@example.org") {
 		t.Fatal("a blank domain must not hide the exact address")
 	}
 }
@@ -148,12 +148,27 @@ func TestProviderBlankDomainFallsBackToEquals(t *testing.T) {
 func TestProviderDuplicateKeyWithEmailsFailsClosed(t *testing.T) {
 	bound := sdkconfig.APIKeyEntry{Key: "dup", Emails: []sdkconfig.EmailMatcher{{Domain: "example.com"}}}
 	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{{Key: "dup"}, bound}))
-	if r := authenticateResult(t, p, "dup"); r.AllowedEmails == nil || !r.AllowedEmails.Matches("a@example.com") {
+	if r := authenticateResult(t, p, "dup"); r.AllowedEmails == nil || !r.AllowedEmails.Matches("codex", "a@example.com") {
 		t.Fatal("a bound copy must outweigh an unrestricted one")
 	}
 	p = newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{bound, {Key: "dup", Auths: []string{"a.json"}}}))
 	r := authenticateResult(t, p, "dup")
 	if r.AllowedEmails != nil || !reflect.DeepEqual(r.AllowedAuths, []string{blockedAuthRef}) {
 		t.Fatalf("two bound copies must fail closed, got %#v", r)
+	}
+}
+
+func TestProviderCompilesEmailProviders(t *testing.T) {
+	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{
+		{Key: "scoped", Emails: []sdkconfig.EmailMatcher{{Domain: "example.com", Providers: []string{"Codex"}}}},
+		{Key: "blank", Emails: []sdkconfig.EmailMatcher{{Domain: "example.com", Providers: []string{" "}}}},
+	}))
+	scoped := authenticateResult(t, p, "scoped").AllowedEmails
+	if !scoped.Matches("codex", "a@example.com") || scoped.Matches("claude", "a@example.com") {
+		t.Fatal("providers must scope the compiled binding")
+	}
+	blank := authenticateResult(t, p, "blank").AllowedEmails
+	if blank == nil || blank.Matches("codex", "a@example.com") {
+		t.Fatal("a malformed matcher must fail closed")
 	}
 }
