@@ -140,7 +140,7 @@ func compileEmails(matchers []sdkconfig.EmailMatcher) *sdkaccess.EmailBinding {
 		if matcher.Validate() != nil {
 			continue
 		}
-		if matcher.Domain != "" {
+		if strings.TrimSpace(matcher.Domain) != "" {
 			domains = append(domains, matcher.Domain)
 		} else {
 			equals = append(equals, matcher.Equals)

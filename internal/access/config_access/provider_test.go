@@ -136,6 +136,15 @@ func TestProviderEmailsOnlyKeyIsBoundAndMalformedFailsClosed(t *testing.T) {
 	}
 }
 
+func TestProviderBlankDomainFallsBackToEquals(t *testing.T) {
+	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{
+		{Key: "exact", Emails: []sdkconfig.EmailMatcher{{Domain: " ", Equals: "someone@example.org"}}},
+	}))
+	if r := authenticateResult(t, p, "exact"); r.AllowedEmails == nil || !r.AllowedEmails.Matches("someone@example.org") {
+		t.Fatal("a blank domain must not hide the exact address")
+	}
+}
+
 func TestProviderDuplicateKeyWithEmailsFailsClosed(t *testing.T) {
 	bound := sdkconfig.APIKeyEntry{Key: "dup", Emails: []sdkconfig.EmailMatcher{{Domain: "example.com"}}}
 	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{{Key: "dup"}, bound}))
