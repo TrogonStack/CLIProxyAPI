@@ -43,7 +43,9 @@ type ClientSecretAuthorization struct {
 	// IssuerAllowedAuths carries the credential restriction of the key that
 	// minted the secret, so the secret cannot reach other credentials.
 	IssuerAllowedAuths []string
-	Session            json.RawMessage
+	// IssuerAllowedEmails carries the issuer's compiled account email restriction.
+	IssuerAllowedEmails *sdkaccess.EmailBinding
+	Session             json.RawMessage
 }
 
 type clientSecretEntry struct {
@@ -78,7 +80,7 @@ func newClientSecretStore() *clientSecretStore {
 	}
 }
 
-func (s *clientSecretStore) create(session json.RawMessage, lifetime time.Duration, issuerPrincipal, issuerProvider string, issuerAllowedAuths []string) (string, ClientSecretAuthorization, time.Time, error) {
+func (s *clientSecretStore) create(session json.RawMessage, lifetime time.Duration, issuerPrincipal, issuerProvider string, issuerAllowedAuths []string, issuerAllowedEmails *sdkaccess.EmailBinding) (string, ClientSecretAuthorization, time.Time, error) {
 	if s == nil {
 		return "", ClientSecretAuthorization{}, time.Time{}, errors.New("Realtime client secret store unavailable")
 	}
@@ -91,11 +93,12 @@ func (s *clientSecretStore) create(session json.RawMessage, lifetime time.Durati
 		return "", ClientSecretAuthorization{}, time.Time{}, errSessionID
 	}
 	authorization := ClientSecretAuthorization{
-		Principal:          sessionID,
-		IssuerPrincipal:    strings.TrimSpace(issuerPrincipal),
-		IssuerProvider:     strings.TrimSpace(issuerProvider),
-		IssuerAllowedAuths: append([]string(nil), issuerAllowedAuths...),
-		Session:            append(json.RawMessage(nil), session...),
+		Principal:           sessionID,
+		IssuerPrincipal:     strings.TrimSpace(issuerPrincipal),
+		IssuerProvider:      strings.TrimSpace(issuerProvider),
+		IssuerAllowedAuths:  append([]string(nil), issuerAllowedAuths...),
+		IssuerAllowedEmails: issuerAllowedEmails,
+		Session:             append(json.RawMessage(nil), session...),
 	}
 	now := s.currentTime()
 	expiresAt := now.Add(lifetime)
@@ -279,7 +282,7 @@ func (h *Handler) createClientSecret(c *gin.Context, session json.RawMessage, ex
 	if value, ok := c.Get(sdkaccess.AllowedAuthsContextKey); ok {
 		issuerAllowedAuths, _ = value.([]string)
 	}
-	token, authorization, expiresAt, errCreate := h.clientSecrets.create(upstreamSession, lifetime, issuerPrincipalValue, issuerProviderValue, issuerAllowedAuths)
+	token, authorization, expiresAt, errCreate := h.clientSecrets.create(upstreamSession, lifetime, issuerPrincipalValue, issuerProviderValue, issuerAllowedAuths, sdkaccess.AllowedEmailsFromGin(c))
 	if errCreate != nil {
 		if errors.Is(errCreate, errClientSecretCapacity) {
 			c.Header("Retry-After", "1")

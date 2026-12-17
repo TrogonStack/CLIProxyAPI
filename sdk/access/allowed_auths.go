@@ -32,7 +32,7 @@ const AllowedAuthIDsContextKey = "accessAllowedAuthIDs"
 // so, the IDs of the credentials it may use. A restricted request whose IDs were never
 // published gets an empty list, so a consumer that checks the list fails closed.
 func AllowedAuthIDsFromGin(c *gin.Context) (ids []string, restricted bool) {
-	if len(AllowedAuthsFromGin(c)) == 0 {
+	if !RestrictedFromGin(c) {
 		return nil, false
 	}
 	value, exists := c.Get(AllowedAuthIDsContextKey)

@@ -20,7 +20,11 @@ type Result struct {
 	// AllowedAuths restricts the request to the listed credentials (credential
 	// IDs or file names). Empty means the principal is not restricted.
 	AllowedAuths []string
-	Metadata     map[string]string
+	// AllowedEmails additionally allows the credentials whose account email it
+	// matches. A request is restricted when AllowedAuths is non-empty or
+	// AllowedEmails is non-nil; a credential matching either is allowed.
+	AllowedEmails *EmailBinding
+	Metadata      map[string]string
 }
 
 var (

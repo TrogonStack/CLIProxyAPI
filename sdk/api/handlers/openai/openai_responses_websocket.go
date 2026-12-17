@@ -455,6 +455,11 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurnResult(c *
 		} else {
 			c.Set(sdkaccess.AllowedAuthsContextKey, nil)
 		}
+		if result.AllowedEmails != nil {
+			c.Set(sdkaccess.AllowedEmailsContextKey, result.AllowedEmails)
+		} else {
+			c.Set(sdkaccess.AllowedEmailsContextKey, nil)
+		}
 		if c.Request != nil {
 			reqCtx := usage.WithAPIKey(c.Request.Context(), result.Principal)
 			reqCtx = usage.WithAccessProvider(reqCtx, result.Provider)
@@ -1062,6 +1067,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				// Snapshot on the turn goroutine; the authorizer runs on the executor goroutine and
 				// must not read the gin context, which this goroutine rewrites per turn.
 				boundAllowedAuths := append([]string(nil), sdkaccess.AllowedAuthsFromGin(c)...)
+				boundAllowedEmails := sdkaccess.AllowedEmailsFromGin(c)
 				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte) ([]byte, error) {
 					result, errAuth := h.authenticateResponsesWebsocketTurnResult(c, upgradeRequest, turnPayload, modelName, false)
 					if errAuth == nil && result != nil && result.Principal != "" && result.Principal != boundPrincipal {
@@ -1072,7 +1078,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					}
 					// The in-flight stream was dispatched under boundAllowedAuths. A frame whose
 					// binding changed (key rebound mid-socket) must not ride the stale restriction.
-					if errAuth == nil && result != nil && !sameAllowedAuths(result.AllowedAuths, boundAllowedAuths) {
+					if errAuth == nil && result != nil && (!sameAllowedAuths(result.AllowedAuths, boundAllowedAuths) || !result.AllowedEmails.Equal(boundAllowedEmails)) {
 						errAuth = &interfaces.ErrorMessage{
 							StatusCode: http.StatusUnauthorized,
 							Error:      errors.New("client credential binding changed during the websocket stream; reconnect"),

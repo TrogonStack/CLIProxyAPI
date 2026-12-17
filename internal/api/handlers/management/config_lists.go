@@ -172,10 +172,10 @@ func (h *Handler) PutAPIKeys(c *gin.Context) {
 	defer h.mu.Unlock()
 	// A plain string keeps the binding the key already has, so a list of bare keys can
 	// never widen a bound key. An object states its binding explicitly.
-	bindings := make(map[string][]string, len(h.cfg.APIKeys))
+	bindings := make(map[string]config.APIKeyEntry, len(h.cfg.APIKeys))
 	for _, entry := range h.cfg.APIKeys {
 		if entry.Bound() {
-			bindings[strings.TrimSpace(entry.Key)] = entry.Auths
+			bindings[strings.TrimSpace(entry.Key)] = entry
 		}
 	}
 	var next config.SDKConfig
@@ -183,7 +183,8 @@ func (h *Handler) PutAPIKeys(c *gin.Context) {
 	for _, item := range items {
 		entry := item.entry
 		if item.plain {
-			entry.Auths = bindings[strings.TrimSpace(entry.Key)]
+			bound := bindings[strings.TrimSpace(entry.Key)]
+			entry.Auths, entry.Emails = bound.Auths, bound.Emails
 		}
 		next.APIKeys = append(next.APIKeys, entry)
 	}

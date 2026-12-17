@@ -982,3 +982,16 @@ func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
 		t.Fatalf("expected no diff between nil and empty RequestScopedErrors slices, got %v", noDiff)
 	}
 }
+
+func TestAPIKeyEntriesEqualComparesEmails(t *testing.T) {
+	base := []config.APIKeyEntry{{Key: "k", Emails: []config.EmailMatcher{{Domain: "example.com"}}}}
+	same := []config.APIKeyEntry{{Key: "k", Emails: []config.EmailMatcher{{Domain: "example.com"}}}}
+	changed := []config.APIKeyEntry{{Key: "k", Emails: []config.EmailMatcher{{Domain: "example.org"}}}}
+	dropped := []config.APIKeyEntry{{Key: "k"}}
+	if !apiKeyEntriesEqual(base, same) {
+		t.Fatal("identical email bindings must be equal")
+	}
+	if apiKeyEntriesEqual(base, changed) || apiKeyEntriesEqual(base, dropped) {
+		t.Fatal("a changed or dropped email binding must be seen as a config change")
+	}
+}

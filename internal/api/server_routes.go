@@ -1197,20 +1197,21 @@ func (s *Server) handleHomeGeminiModel(c *gin.Context) {
 func (s *Server) availableModelInfosForRequest(c *gin.Context) []*registry.ModelInfo {
 	modelRegistry := registry.GetGlobalRegistry()
 	refs := sdkaccess.AllowedAuthsFromGin(c)
-	if len(refs) == 0 {
+	emails := sdkaccess.AllowedEmailsFromGin(c)
+	if len(refs) == 0 && emails == nil {
 		return modelRegistry.GetAvailableModelInfos()
 	}
 	if s == nil || s.handlers == nil || s.handlers.AuthManager == nil {
 		return nil
 	}
-	return modelRegistry.GetAvailableModelInfosForClients(s.handlers.AuthManager.AllowedAuthIDs(refs))
+	return modelRegistry.GetAvailableModelInfosForClients(s.handlers.AuthManager.AllowedAuthIDsFor(refs, emails))
 }
 
 func (s *Server) loadHomeModelEntries(c *gin.Context) ([]homeModelEntry, bool) {
 	if s == nil || c == nil || c.Request == nil {
 		return nil, false
 	}
-	if len(sdkaccess.AllowedAuthsFromGin(c)) > 0 {
+	if sdkaccess.RestrictedFromGin(c) {
 		// Home chooses credentials itself and cannot honor a key binding, so a
 		// bound key sees no models, matching the dispatch refusal.
 		return nil, true
@@ -1639,11 +1640,12 @@ func homeModelInt64Value(model map[string]any, keys ...string) int64 {
 // cannot enforce a binding, exposes none of them.
 func (s *Server) turnCostScope(c *gin.Context) turncost.Scope {
 	refs := sdkaccess.AllowedAuthsFromGin(c)
-	if len(refs) == 0 {
+	emails := sdkaccess.AllowedEmailsFromGin(c)
+	if len(refs) == 0 && emails == nil {
 		return nil
 	}
 	if s == nil || s.handlers == nil || s.handlers.AuthManager == nil || s.handlers.AuthManager.HomeEnabled() {
 		return turncost.AuthIDScope(nil)
 	}
-	return turncost.AuthIDScope(s.handlers.AuthManager.AllowedAuthIDs(refs))
+	return turncost.AuthIDScope(s.handlers.AuthManager.AllowedAuthIDsFor(refs, emails))
 }

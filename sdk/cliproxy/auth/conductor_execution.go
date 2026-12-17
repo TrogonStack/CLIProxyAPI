@@ -3313,45 +3313,42 @@ func disallowFreeAuthFromMetadata(meta map[string]any) bool {
 // allowedAuthsFromMetadata parses the client-key credential restriction. It returns nil
 // when the request is unrestricted. A restriction that cannot be parsed fails closed by
 // returning an empty, non-nil set.
-func allowedAuthsFromMetadata(meta map[string]any) map[string]struct{} {
+func allowedAuthsFromMetadata(meta map[string]any) *authRefSet {
 	if len(meta) == 0 {
 		return nil
 	}
-	raw, ok := meta[cliproxyexecutor.AllowedAuthsMetadataKey]
-	if !ok || raw == nil {
-		return nil
-	}
 	var refs []string
-	switch val := raw.(type) {
-	case []string:
-		refs = val
-	case []any:
-		for _, item := range val {
-			ref, isString := item.(string)
-			if !isString {
-				return map[string]struct{}{}
+	if raw, ok := meta[cliproxyexecutor.AllowedAuthsMetadataKey]; ok && raw != nil {
+		switch val := raw.(type) {
+		case []string:
+			refs = val
+		case []any:
+			for _, item := range val {
+				ref, isString := item.(string)
+				if !isString {
+					return &authRefSet{}
+				}
+				refs = append(refs, ref)
 			}
-			refs = append(refs, ref)
-		}
-	default:
-		return map[string]struct{}{}
-	}
-	set := make(map[string]struct{}, len(refs))
-	for _, ref := range refs {
-		if trimmed := strings.TrimSpace(ref); trimmed != "" {
-			set[trimmed] = struct{}{}
+		default:
+			return &authRefSet{}
 		}
 	}
-	if len(set) == 0 && len(refs) == 0 {
-		return nil
+	var emails *sdkaccess.EmailBinding
+	if raw, ok := meta[cliproxyexecutor.AllowedEmailsMetadataKey]; ok && raw != nil {
+		binding, isBinding := raw.(*sdkaccess.EmailBinding)
+		if !isBinding {
+			return &authRefSet{}
+		}
+		emails = binding
 	}
-	return set
+	return newAuthRefSet(refs, emails)
 }
 
 // allowedAuthsForRequest returns the client-key credential restriction of a request. It
 // reads the execution metadata first and falls back to the authenticated request carried
 // by ctx, so selections made outside the regular handler path stay restricted too.
-func allowedAuthsForRequest(ctx context.Context, meta map[string]any) map[string]struct{} {
+func allowedAuthsForRequest(ctx context.Context, meta map[string]any) *authRefSet {
 	if set := allowedAuthsFromMetadata(meta); set != nil {
 		return set
 	}
@@ -3367,53 +3364,92 @@ func allowedAuthsForRequest(ctx context.Context, meta map[string]any) map[string
 	if !ok || ginCtx == nil {
 		return nil
 	}
-	value, exists := ginCtx.Get(sdkaccess.AllowedAuthsContextKey)
-	if !exists {
-		return nil
+	var refs []string
+	if value, exists := ginCtx.Get(sdkaccess.AllowedAuthsContextKey); exists && value != nil {
+		var isRefs bool
+		if refs, isRefs = value.([]string); !isRefs {
+			// An unreadable restriction must not widen access.
+			return &authRefSet{}
+		}
 	}
-	if value == nil {
-		return nil
+	var emails *sdkaccess.EmailBinding
+	if value, exists := ginCtx.Get(sdkaccess.AllowedEmailsContextKey); exists && value != nil {
+		binding, isBinding := value.(*sdkaccess.EmailBinding)
+		if !isBinding {
+			return &authRefSet{}
+		}
+		emails = binding
 	}
-	refs, isRefs := value.([]string)
-	if !isRefs {
-		// An unreadable restriction must not widen access.
-		return map[string]struct{}{}
-	}
-	if len(refs) == 0 {
-		return nil
-	}
-	return allowedAuthsFromMetadata(map[string]any{cliproxyexecutor.AllowedAuthsMetadataKey: refs})
+	return newAuthRefSet(refs, emails)
 }
 
 // AuthAllowedByRefs reports whether the credential is permitted by a client-key restriction
 // given as credential IDs or file names. An empty restriction permits every credential.
 func AuthAllowedByRefs(auth *Auth, refs []string) bool {
-	if len(refs) == 0 {
-		return true
-	}
-	set := make(map[string]struct{}, len(refs))
-	for _, ref := range refs {
-		if trimmed := strings.TrimSpace(ref); trimmed != "" {
-			set[trimmed] = struct{}{}
-		}
-	}
-	return authMatchesAllowedSet(set, auth)
+	return AuthAllowedByBinding(auth, refs, nil)
 }
 
-// authMatchesAllowedSet reports whether the credential ID or file name is in the set.
-func authMatchesAllowedSet(set map[string]struct{}, auth *Auth) bool {
-	if auth == nil {
+// AuthAllowedByBinding reports whether the credential is permitted by a client-key
+// restriction made of credential IDs or file names and an account email binding. A
+// credential matching either is allowed. No restriction permits every credential.
+func AuthAllowedByBinding(auth *Auth, refs []string, emails *sdkaccess.EmailBinding) bool {
+	set := newAuthRefSet(refs, emails)
+	if set == nil {
+		return true
+	}
+	return set.matches(auth)
+}
+
+// authRefSet is a parsed client-key credential restriction: exact credential IDs or file
+// names plus a compiled account email binding. The zero value matches nothing.
+type authRefSet struct {
+	exact  map[string]struct{}
+	emails *sdkaccess.EmailBinding
+}
+
+// newAuthRefSet builds the set. It returns nil when there are no refs and no email
+// binding, which means unrestricted. A non-empty refs list of only blank items still
+// yields a set that matches nothing.
+func newAuthRefSet(refs []string, emails *sdkaccess.EmailBinding) *authRefSet {
+	if len(refs) == 0 && emails == nil {
+		return nil
+	}
+	set := &authRefSet{exact: make(map[string]struct{}, len(refs)), emails: emails}
+	for _, ref := range refs {
+		if trimmed := strings.TrimSpace(ref); trimmed != "" {
+			set.exact[trimmed] = struct{}{}
+		}
+	}
+	return set
+}
+
+// matches reports whether the credential ID or file name is in the set, or its account
+// email matches the email binding.
+func (s *authRefSet) matches(auth *Auth) bool {
+	if s == nil || auth == nil {
 		return false
 	}
-	if _, ok := set[auth.ID]; ok {
+	if _, ok := s.exact[auth.ID]; ok {
 		return true
 	}
 	if name := strings.TrimSpace(auth.FileName); name != "" {
-		if _, ok := set[name]; ok {
+		if _, ok := s.exact[name]; ok {
 			return true
 		}
 	}
-	return false
+	return s.emails != nil && s.emails.Matches(authEmail(auth))
+}
+
+// authEmail returns the account email recorded in the credential metadata, falling back
+// to its attributes.
+func authEmail(auth *Auth) string {
+	if email := authMetadataString(auth, "email"); email != "" {
+		return email
+	}
+	if auth != nil && auth.Attributes != nil {
+		return strings.TrimSpace(auth.Attributes["email"])
+	}
+	return ""
 }
 
 func isFreeCodexAuth(auth *Auth) bool {

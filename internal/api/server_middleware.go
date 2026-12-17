@@ -525,6 +525,9 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 				if len(result.AllowedAuths) > 0 {
 					c.Set(sdkaccess.AllowedAuthsContextKey, result.AllowedAuths)
 				}
+				if result.AllowedEmails != nil {
+					c.Set(sdkaccess.AllowedEmailsContextKey, result.AllowedEmails)
+				}
 				reqCtx := coreusage.WithAPIKey(c.Request.Context(), result.Principal)
 				reqCtx = coreusage.WithAccessProvider(reqCtx, result.Provider)
 				reqCtx = coreusage.WithIsNativeKey(reqCtx, coreusage.IsNativeAccessProvider(result.Provider))
@@ -595,6 +598,9 @@ func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handl
 		c.Set("accessProvider", provider)
 		if len(authorization.IssuerAllowedAuths) > 0 {
 			c.Set(sdkaccess.AllowedAuthsContextKey, authorization.IssuerAllowedAuths)
+		}
+		if authorization.IssuerAllowedEmails != nil {
+			c.Set(sdkaccess.AllowedEmailsContextKey, authorization.IssuerAllowedEmails)
 		}
 		reqCtx := coreusage.WithAPIKey(c.Request.Context(), principal)
 		reqCtx = coreusage.WithAccessProvider(reqCtx, provider)

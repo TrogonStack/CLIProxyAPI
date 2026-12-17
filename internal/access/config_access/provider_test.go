@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
@@ -87,5 +88,72 @@ func TestProviderAllowedAuthsAcceptedFromEveryKeySource(t *testing.T) {
 		if authErr != nil || !reflect.DeepEqual(result.AllowedAuths, []string{"a.json"}) {
 			t.Fatalf("%s: result=%v err=%v", name, result, authErr)
 		}
+	}
+}
+
+func authenticateResult(t *testing.T, p *provider, key string) *sdkaccess.Result {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	result, err := p.Authenticate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("authenticate %q: %v", key, err)
+	}
+	return result
+}
+
+func TestProviderCompilesEmailBindingOnce(t *testing.T) {
+	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{
+		{Key: "team", Auths: []string{"claude-team.json"}, Emails: []sdkconfig.EmailMatcher{{Domain: "Example.com"}, {Equals: "Someone@example.org"}}},
+		{Key: "plain"},
+	}))
+	first, second := authenticateResult(t, p, "team"), authenticateResult(t, p, "team")
+	if first.AllowedEmails == nil || first.AllowedEmails != second.AllowedEmails {
+		t.Fatal("the compiled binding must be shared across requests")
+	}
+	if !first.AllowedEmails.Matches("a+b@example.com") || !first.AllowedEmails.Matches("someone@example.org") || first.AllowedEmails.Matches("a@sub.example.com") {
+		t.Fatal("compiled binding does not match as configured")
+	}
+	if got := first.AllowedAuths; !reflect.DeepEqual(got, []string{"claude-team.json"}) {
+		t.Fatalf("AllowedAuths = %v", got)
+	}
+	if plain := authenticateResult(t, p, "plain"); plain.AllowedEmails != nil || len(plain.AllowedAuths) != 0 {
+		t.Fatal("plain key must stay unrestricted")
+	}
+}
+
+func TestProviderEmailsOnlyKeyIsBoundAndMalformedFailsClosed(t *testing.T) {
+	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{
+		{Key: "emails-only", Emails: []sdkconfig.EmailMatcher{{Domain: "example.com"}}},
+		{Key: "broken", Emails: []sdkconfig.EmailMatcher{{Domain: "a@example.com"}, {}}},
+	}))
+	if r := authenticateResult(t, p, "emails-only"); len(r.AllowedAuths) != 0 || r.AllowedEmails == nil {
+		t.Fatalf("emails-only key = %#v", r)
+	}
+	broken := authenticateResult(t, p, "broken")
+	if broken.AllowedEmails == nil || broken.AllowedEmails.Matches("a@example.com") {
+		t.Fatal("a key whose matchers are all malformed must stay bound to nothing")
+	}
+}
+
+func TestProviderBlankDomainFallsBackToEquals(t *testing.T) {
+	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{
+		{Key: "exact", Emails: []sdkconfig.EmailMatcher{{Domain: " ", Equals: "someone@example.org"}}},
+	}))
+	if r := authenticateResult(t, p, "exact"); r.AllowedEmails == nil || !r.AllowedEmails.Matches("someone@example.org") {
+		t.Fatal("a blank domain must not hide the exact address")
+	}
+}
+
+func TestProviderDuplicateKeyWithEmailsFailsClosed(t *testing.T) {
+	bound := sdkconfig.APIKeyEntry{Key: "dup", Emails: []sdkconfig.EmailMatcher{{Domain: "example.com"}}}
+	p := newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{{Key: "dup"}, bound}))
+	if r := authenticateResult(t, p, "dup"); r.AllowedEmails == nil || !r.AllowedEmails.Matches("a@example.com") {
+		t.Fatal("a bound copy must outweigh an unrestricted one")
+	}
+	p = newProvider("", normalizeKeys([]sdkconfig.APIKeyEntry{bound, {Key: "dup", Auths: []string{"a.json"}}}))
+	r := authenticateResult(t, p, "dup")
+	if r.AllowedEmails != nil || !reflect.DeepEqual(r.AllowedAuths, []string{blockedAuthRef}) {
+		t.Fatalf("two bound copies must fail closed, got %#v", r)
 	}
 }

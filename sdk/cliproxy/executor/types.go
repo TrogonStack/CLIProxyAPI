@@ -28,6 +28,10 @@ const DisallowFreeAuthMetadataKey = "disallow_free_auth"
 // matches a credential ID or file name. Missing or empty means no restriction.
 const AllowedAuthsMetadataKey = "allowed_auths"
 
+// AllowedEmailsMetadataKey carries the compiled account email restriction of the client key
+// (*access.EmailBinding) next to AllowedAuthsMetadataKey. A value of another type fails closed.
+const AllowedEmailsMetadataKey = "allowed_emails"
+
 // AuthSelectionModelMetadataKey overrides the model used only for auth selection.
 const AuthSelectionModelMetadataKey = "auth_selection_model"
 
