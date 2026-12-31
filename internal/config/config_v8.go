@@ -129,7 +129,6 @@ func buildV8Paths() []configPath {
 		{"max-retry-interval", "routing.retry.max-retry-interval"},
 		{"disable-cooling", "routing.cooldown.disable-cooling"}, {"save-cooldown-status", "routing.cooldown.save-cooldown-status"},
 		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
-		{"quota-usage-check-interval", "routing.cooldown.quota-usage-check-interval"},
 		{"cooldown-status-code", "routing.cooldown.status-code"},
 		{"proxy-url", "requests.proxy-url"}, {"tls-handshake-timeout-seconds", "requests.tls-handshake-timeout-seconds"}, {"passthrough-headers", "requests.passthrough-headers"},
 		{"nonstream-keepalive-interval", "requests.nonstream-keepalive-interval"}, {"streaming", "requests.streaming"}, {"payload", "requests.payload"},
@@ -142,8 +141,8 @@ func buildV8Paths() []configPath {
 		{"error-logs-max-files", "observability.logs.error-logs-max-files"},
 		{"usage-statistics-enabled", "observability.usage.usage-statistics-enabled"},
 		{"redis-usage-queue-retention-seconds", "observability.usage.redis-usage-queue-retention-seconds"}, {"pprof", "observability.pprof"},
-		{"codex-turn-costs", "observability.codex-turn-costs"},
 	}
+	prefixes = append(prefixes, forkV8Paths...)
 	for _, path := range CredentialConfigPaths() {
 		prefixes = append(prefixes, configPath{path.Legacy, path.Path})
 	}

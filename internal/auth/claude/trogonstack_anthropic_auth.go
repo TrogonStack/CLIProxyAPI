@@ -1,9 +1,11 @@
 package claude
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
 // decodeRefreshReceipt rebuilds the tokens a successful refresh saved, for
@@ -23,4 +25,17 @@ func decodeRefreshReceipt(value ojson.Result) (*ClaudeTokenData, error) {
 		RateLimitTier:    value.Get("rate_limit_tier").String(),
 		Expire:           value.Get("expired").String(),
 	}, nil
+}
+
+// refreshTokensJournaled refreshes as upstream does unless the store bound a journal.
+// With one, the grant is claimed first and never replayed after a lost response.
+func (o *ClaudeAuth) refreshTokensJournaled(ctx context.Context, refreshToken string) (*ClaudeTokenData, error) {
+	journal, journaled := codex.RefreshJournalFromContext(ctx)
+	if !journaled {
+		return o.refreshTokensSingleFlight(ctx, refreshToken)
+	}
+	return codex.JournalRefresh(ctx, journal, ClientID, refreshToken, func() (*ClaudeTokenData, error) {
+		tokenData, errRefresh := o.refreshTokensSingleFlight(ctx, refreshToken)
+		return tokenData, codex.QualifyRefreshOutcome("response", errRefresh)
+	}, decodeRefreshReceipt)
 }

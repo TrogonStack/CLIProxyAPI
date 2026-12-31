@@ -3,6 +3,7 @@ package handlers
 import (
 	"github.com/gin-gonic/gin"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"golang.org/x/net/context"
 )
 
@@ -33,3 +34,13 @@ func AllowedEmailsFromContext(ctx context.Context) *sdkaccess.EmailBinding {
 }
 
 func allowedAuthsFromGin(c *gin.Context) []string { return sdkaccess.AllowedAuthsFromGin(c) }
+
+// addKeyBindingMetadata passes the credential restriction of the client key on to selection.
+func addKeyBindingMetadata(ctx context.Context, meta map[string]any) {
+	if allowedAuths := AllowedAuthsFromContext(ctx); len(allowedAuths) > 0 {
+		meta[coreexecutor.AllowedAuthsMetadataKey] = allowedAuths
+	}
+	if emails := AllowedEmailsFromContext(ctx); emails != nil {
+		meta[coreexecutor.AllowedEmailsMetadataKey] = emails
+	}
+}

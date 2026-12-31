@@ -1,9 +1,11 @@
 package xai
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
 // decodeRefreshReceipt rebuilds the tokens a successful refresh saved, for
@@ -22,4 +24,17 @@ func decodeRefreshReceipt(value ojson.Result) (*TokenData, error) {
 		Email:        value.Get("email").String(),
 		Subject:      value.Get("sub").String(),
 	}, nil
+}
+
+// refreshTokensJournaled refreshes as upstream does unless the store bound a journal.
+// With one, the grant is claimed first and never replayed after a lost response.
+func (a *XAIAuth) refreshTokensJournaled(ctx context.Context, refreshToken, tokenEndpoint string) (*TokenData, error) {
+	journal, journaled := codex.RefreshJournalFromContext(ctx)
+	if !journaled {
+		return a.refreshTokensSingleFlight(ctx, refreshToken, tokenEndpoint)
+	}
+	return codex.JournalRefresh(ctx, journal, ClientID, refreshToken, func() (*TokenData, error) {
+		tokenData, errRefresh := a.refreshTokensSingleFlight(ctx, refreshToken, tokenEndpoint)
+		return tokenData, codex.QualifyRefreshOutcome("response", errRefresh)
+	}, decodeRefreshReceipt)
 }

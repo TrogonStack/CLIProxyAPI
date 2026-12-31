@@ -18,40 +18,40 @@ func RefreshJournalFromContext(ctx context.Context) (RefreshJournal, bool) {
 	return journal, ok && journal != nil
 }
 
+// claimedGrant is a journal view of one grant already claimed under key.
+type claimedGrant struct {
+	RefreshJournal
+	key string
+}
+
+func (g claimedGrant) RefreshClaim(context.Context, string) (bool, error) { return true, nil }
+
+func (g claimedGrant) RefreshComplete(ctx context.Context, _ string, receipt []byte) error {
+	return g.RefreshJournal.RefreshComplete(ctx, g.key, receipt)
+}
+
+func (g claimedGrant) RefreshRelease(ctx context.Context, _ string) error {
+	return g.RefreshJournal.RefreshRelease(ctx, g.key)
+}
+
 // completeClaimedRefresh runs the exchange of a grant claimed under key and
 // saves its outcome, or gives the claim back when the grant was not consumed.
 func completeClaimedRefresh[T any](ctx context.Context, journal RefreshJournal, key string, run func() (T, error)) (T, error) {
-	var zero T
-	value, errRun := run()
-	completeCtx, cancelComplete := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
-	defer cancelComplete()
-	if errRun != nil && (IsRefreshPreSendError(errRun) || isRefreshDeclined(errRun)) {
-		if errRelease := journal.RefreshRelease(completeCtx, key); errRelease != nil {
-			return zero, errors.Join(errRun, &RefreshOutcomeUnknownError{Stage: "claim-release", Cause: errRelease})
+	var declined error
+	value, err := journalRefresh(ctx, claimedGrant{RefreshJournal: journal, key: key}, "", "", func() (T, error) {
+		value, errRun := run()
+		if isRefreshDeclined(errRun) {
+			// The journal gives a claim back for failures before sending only,
+			// and a declined grant is just as unconsumed.
+			declined = errRun
+			errRun = &RefreshPreSendError{Stage: "declined", Cause: errRun}
 		}
-		return zero, errRun
+		return value, errRun
+	}, nil)
+	if declined != nil && !IsRefreshOutcomeUnknown(err) {
+		return value, declined
 	}
-	doc := ojson.NewDoc(nil)
-	var errSet error
-	if errRun == nil {
-		errSet = doc.Set("value", value)
-	} else {
-		var outcome *RefreshOutcomeUnknownError
-		if errors.As(errRun, &outcome) {
-			errSet = doc.Set("stage", outcome.Stage)
-		} else {
-			errSet = doc.Set("rejected", refreshRejectionCode(errRun))
-		}
-	}
-	if errSet != nil {
-		return zero, &RefreshOutcomeUnknownError{Stage: "receipt-encode", Cause: errSet}
-	}
-	// Use an independent acquisition context for the receipt, just as for the
-	// exchange itself. Caller cancellation must not discard a successful rotation.
-	if errComplete := journal.RefreshComplete(completeCtx, key, doc.Bytes()); errComplete != nil {
-		return zero, errors.Join(errRun, &RefreshOutcomeUnknownError{Stage: "receipt-write", Cause: errComplete})
-	}
-	return value, errRun
+	return value, err
 }
 
 // RefreshBaseline is the access token a caller of JournalRefresh wants replaced.

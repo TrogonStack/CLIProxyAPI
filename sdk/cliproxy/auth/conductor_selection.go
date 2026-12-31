@@ -174,12 +174,12 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 		disallowFreeAuth:          disallowFreeAuthFromMetadata(opts.Metadata),
 		requireImageGeneration:    requireImageGenerationFromMetadata(opts.Metadata),
 		globalImageGenDisabledAll: globalDisableImageGenerationAllFromMetadata(opts.Metadata),
-		allowedAuths:              allowedAuthsForRequest(ctx, opts.Metadata),
 	}
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
 	}
+	eligibility.allowedAuths = allowedAuthsForRequest(ctx, opts.Metadata)
 	return eligibility
 }
 

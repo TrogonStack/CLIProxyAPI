@@ -1,10 +1,12 @@
 package kimi
 
 import (
+	"context"
 	"fmt"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
 // kimiRefreshReceipt is what a successful refresh saves. Kimi reports expiry as
@@ -39,4 +41,24 @@ func decodeKimiRefreshReceipt(value ojson.Result) (*kimiRefreshReceipt, error) {
 		},
 		Expired: value.Get("expired").String(),
 	}, nil
+}
+
+// refreshTokenJournaled refreshes as upstream does unless the store bound a journal.
+// With one, the grant is claimed first and never replayed after a lost response.
+func (c *DeviceFlowClient) refreshTokenJournaled(ctx context.Context, refreshToken string) (*KimiTokenData, error) {
+	journal, journaled := codex.RefreshJournalFromContext(ctx)
+	if !journaled {
+		return c.refreshTokenSingleFlight(ctx, refreshToken)
+	}
+	receipt, errRefresh := codex.JournalRefresh(ctx, journal, kimiClientID, refreshToken, func() (*kimiRefreshReceipt, error) {
+		tokenData, errSend := c.refreshTokenSingleFlight(ctx, refreshToken)
+		if errSend = codex.QualifyRefreshOutcome("response", errSend); errSend != nil {
+			return nil, errSend
+		}
+		return newKimiRefreshReceipt(tokenData), nil
+	}, decodeKimiRefreshReceipt)
+	if errRefresh != nil {
+		return nil, errRefresh
+	}
+	return &receipt.KimiTokenData, nil
 }

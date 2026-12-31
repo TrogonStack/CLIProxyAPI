@@ -15,7 +15,6 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -564,16 +563,7 @@ func (o *ClaudeAuth) RefreshTokens(ctx context.Context, refreshToken string) (*C
 			refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(callCtx), claudeRefreshTimeout)
 			defer cancelRefresh()
 			refreshCtx = context.WithValue(refreshCtx, claudeRefreshHandshakeTimeoutContextKey{}, claudeRefreshHandshakeTimeout)
-			// Without a journal bound by the store, refresh as before. With one,
-			// the grant is claimed first and never replayed after a lost response.
-			journal, journaled := codex.RefreshJournalFromContext(ctx)
-			if !journaled {
-				return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
-			}
-			return codex.JournalRefresh(refreshCtx, journal, ClientID, refreshToken, func() (*ClaudeTokenData, error) {
-				tokenData, errRefresh := o.refreshTokensSingleFlight(refreshCtx, refreshToken)
-				return tokenData, codex.QualifyRefreshOutcome("response", errRefresh)
-			}, decodeRefreshReceipt)
+			return o.refreshTokensJournaled(refreshCtx, refreshToken)
 		},
 	)
 	if err != nil {

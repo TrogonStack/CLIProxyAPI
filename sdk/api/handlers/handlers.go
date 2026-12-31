@@ -458,12 +458,7 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if disallowFreeAuthFromContext(ctx) {
 		meta[coreexecutor.DisallowFreeAuthMetadataKey] = true
 	}
-	if allowedAuths := AllowedAuthsFromContext(ctx); len(allowedAuths) > 0 {
-		meta[coreexecutor.AllowedAuthsMetadataKey] = allowedAuths
-	}
-	if emails := AllowedEmailsFromContext(ctx); emails != nil {
-		meta[coreexecutor.AllowedEmailsMetadataKey] = emails
-	}
+	addKeyBindingMetadata(ctx, meta)
 	if requireImageGen, globalDisabledAll := imageGenerationEligibilityFromContext(ctx); requireImageGen {
 		meta[coreexecutor.RequireImageGenerationMetadataKey] = true
 		if globalDisabledAll {

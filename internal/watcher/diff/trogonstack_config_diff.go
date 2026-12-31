@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 
@@ -23,4 +24,12 @@ func apiKeyEntriesEqual(a, b []config.APIKeyEntry) bool {
 		}
 	}
 	return true
+}
+
+// appendForkConfigChanges describes changes to the settings only this fork has.
+func appendForkConfigChanges(changes []string, oldCfg, newCfg *config.Config) []string {
+	if oldCfg.QuotaUsageCheckInterval != newCfg.QuotaUsageCheckInterval {
+		changes = append(changes, fmt.Sprintf("quota-usage-check-interval: %q -> %q", oldCfg.QuotaUsageCheckInterval, newCfg.QuotaUsageCheckInterval))
+	}
+	return changes
 }

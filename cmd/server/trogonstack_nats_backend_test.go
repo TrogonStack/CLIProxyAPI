@@ -18,23 +18,37 @@ type storePersister interface {
 	PersistAuthFiles(ctx context.Context, message string, paths ...string) error
 }
 
+func envLookup(values map[string]string) func(keys ...string) (string, bool) {
+	return func(keys ...string) (string, bool) {
+		for _, key := range keys {
+			if value := strings.TrimSpace(values[key]); value != "" {
+				return value, true
+			}
+		}
+		return "", false
+	}
+}
+
 func TestNatsBackendIsSelectedByURL(t *testing.T) {
-	if selectBackend(backendEnv{lookup: envLookup(map[string]string{"NATS_CREDS": "x"}), workDir: t.TempDir()}) != nil {
+	if detectNatsBackend(backendEnv{lookup: envLookup(map[string]string{"NATS_CREDS": "x"}), workDir: t.TempDir()}) != nil {
 		t.Fatal("selected nats without NATS_URL")
 	}
-	if selectBackend(backendEnv{lookup: envLookup(map[string]string{"NATS_URL": "nats://127.0.0.1:1"}), workDir: t.TempDir()}) == nil {
-		t.Fatal("NATS_URL did not select a backend")
+	if detectNatsBackend(backendEnv{lookup: envLookup(map[string]string{"NATS_URL": "nats://127.0.0.1:1"}), workDir: t.TempDir()}) == nil {
+		t.Fatal("NATS_URL did not select the backend")
 	}
-	both := envLookup(map[string]string{"PGSTORE_DSN": "postgres://example.invalid/db", "NATS_URL": "nats://127.0.0.1:1"})
-	var got string
-	for _, backend := range storeBackends {
-		if backend.detect(backendEnv{lookup: both, workDir: t.TempDir()}) != nil {
-			got = backend.name
-			break
-		}
+}
+
+func TestSpoolBaseFallbacks(t *testing.T) {
+	be := backendEnv{workDir: "/work", writableBase: "/writable"}
+	if got := be.spoolBase("/configured"); got != "/configured" {
+		t.Fatalf("configured = %q", got)
 	}
-	if got != "postgres" {
-		t.Fatalf("first selected backend = %q, want postgres to keep priority", got)
+	if got := be.spoolBase(""); got != "/writable" {
+		t.Fatalf("writable = %q", got)
+	}
+	be.writableBase = ""
+	if got := be.spoolBase(""); got != "/work" {
+		t.Fatalf("work dir = %q", got)
 	}
 }
 
@@ -55,7 +69,7 @@ func TestNatsBackendSharesCredentialsAcrossReplicas(t *testing.T) {
 				"NATS_STORE_LOCAL_PATH": t.TempDir(),
 			}),
 		}
-		open := selectBackend(env)
+		open := detectNatsBackend(env)
 		if open == nil {
 			t.Fatal("nats backend was not selected")
 		}

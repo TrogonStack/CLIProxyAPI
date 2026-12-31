@@ -14,7 +14,6 @@ const (
 	AuthSourceFile        = "file"
 	AuthSourceGit         = "git"
 	AuthSourceMemory      = "memory"
-	AuthSourceNATS        = "nats"
 	AuthSourceObjectStore = "objectstore"
 	AuthSourcePostgres    = "postgres"
 

@@ -1,9 +1,11 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -19,7 +22,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
-	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -518,9 +520,67 @@ func truncateWebsocketCloseReason(reason string, maxBytes int) string {
 }
 
 func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Context, baseReq *http.Request, payload []byte, requestModelName string, updateRequestContext bool) (string, *interfaces.ErrorMessage) {
-	result, errAuth := h.authenticateResponsesWebsocketTurnResult(c, baseReq, payload, requestModelName, updateRequestContext)
-	if errAuth != nil || result == nil {
-		return "", errAuth
+	if h == nil || h.AccessManager == nil {
+		return "", nil
+	}
+	sourceReq := baseReq
+	if sourceReq == nil && c != nil {
+		sourceReq = c.Request
+	}
+	if sourceReq == nil {
+		return "", nil
+	}
+	authBody := payload
+	if requestModelName != "" && json.Valid(payload) && strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String()) == "" {
+		if updated, errSet := ojson.SetBytes(bytes.Clone(payload), "model", requestModelName); errSet == nil {
+			authBody = updated
+		}
+	}
+	req := sourceReq.Clone(sourceReq.Context())
+	req.Method = http.MethodPost
+	if req.Header != nil {
+		for key := range req.Header {
+			lower := strings.ToLower(key)
+			if lower == "upgrade" || lower == "connection" || lower == "content-length" || strings.HasPrefix(lower, "sec-websocket-") {
+				delete(req.Header, key)
+			}
+		}
+	}
+	req.Body = io.NopCloser(bytes.NewReader(authBody))
+	req.ContentLength = int64(len(authBody))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(authBody)), nil
+	}
+	result, authErr := h.AccessManager.Authenticate(req.Context(), req)
+	if authErr != nil {
+		msg := strings.TrimSpace(authErr.Message)
+		if msg == "" {
+			msg = authErr.Error()
+		}
+		return "", &interfaces.ErrorMessage{
+			StatusCode: authErr.HTTPStatusCode(),
+			Error:      errors.New(msg),
+		}
+	}
+	if result == nil {
+		return "", nil
+	}
+	noteTurnBinding(c, req, result, updateRequestContext)
+	if c != nil && updateRequestContext {
+		c.Set("userApiKey", result.Principal)
+		c.Set(handlers.WebsocketCallerScopeKey, session.CallerScope(result.Principal))
+		c.Set("accessProvider", result.Provider)
+		if len(result.Metadata) > 0 {
+			c.Set("accessMetadata", result.Metadata)
+		} else {
+			c.Set("accessMetadata", nil)
+		}
+		if c.Request != nil {
+			reqCtx := usage.WithAPIKey(c.Request.Context(), result.Principal)
+			reqCtx = usage.WithAccessProvider(reqCtx, result.Provider)
+			reqCtx = usage.WithIsNativeKey(reqCtx, usage.IsNativeAccessProvider(result.Provider))
+			c.Request = c.Request.WithContext(reqCtx)
+		}
 	}
 	return result.Principal, nil
 }
@@ -1248,24 +1308,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return ok && current != nil && !current.Disabled && current.Status != coreauth.StatusDisabled
 				})
 				boundPrincipal := usage.APIKeyFromContext(cliCtx)
-				// Snapshot on the turn goroutine; the authorizer runs on the executor goroutine and
-				// must not read the gin context, which this goroutine rewrites per turn.
-				boundAllowedAuths := append([]string(nil), sdkaccess.AllowedAuthsFromGin(c)...)
-				boundAllowedEmails := sdkaccess.AllowedEmailsFromGin(c)
+				boundCredentials := turnBindingOf(c)
 				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte) ([]byte, error) {
-					result, errAuth := h.authenticateResponsesWebsocketTurnResult(c, upgradeRequest, turnPayload, modelName, false)
-					if errAuth == nil && result != nil && result.Principal != "" && result.Principal != boundPrincipal {
+					principal, errAuth := h.authenticateBoundTurn(c, upgradeRequest, turnPayload, modelName, boundPrincipal, boundCredentials)
+					if errAuth == nil && principal != "" && principal != boundPrincipal {
 						errAuth = &interfaces.ErrorMessage{
 							StatusCode: http.StatusUnauthorized,
 							Error:      errors.New("client credential changed during the websocket stream; reconnect"),
-						}
-					}
-					// The in-flight stream was dispatched under boundAllowedAuths. A frame whose
-					// binding changed (key rebound mid-socket) must not ride the stale restriction.
-					if errAuth == nil && result != nil && (!sameAllowedAuths(result.AllowedAuths, boundAllowedAuths) || !result.AllowedEmails.Equal(boundAllowedEmails)) {
-						errAuth = &interfaces.ErrorMessage{
-							StatusCode: http.StatusUnauthorized,
-							Error:      errors.New("client credential binding changed during the websocket stream; reconnect"),
 						}
 					}
 					if errAuth == nil {

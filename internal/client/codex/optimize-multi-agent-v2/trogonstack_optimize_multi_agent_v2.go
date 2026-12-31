@@ -50,3 +50,15 @@ func codexAllowedClients(ctx context.Context) (map[string]struct{}, bool) {
 	}
 	return set, true
 }
+
+// stripModelsForUnusableKey drops the model list the client wrote into the description
+// when a bound key has no usable model: it can name credentials the key may not use.
+func stripModelsForUnusableKey(ctx context.Context, doc *ojson.Doc, toolPaths []string, formattedMarkdown string) bool {
+	if len(toolPaths) == 0 || formattedMarkdown != "" {
+		return false
+	}
+	if _, restricted := codexAllowedClients(ctx); !restricted {
+		return false
+	}
+	return stripCodexSpawnAgentModels(doc, toolPaths)
+}

@@ -363,17 +363,7 @@ func (a *XAIAuth) RefreshTokens(ctx context.Context, refreshToken, tokenEndpoint
 	tokenEndpoint = strings.TrimSpace(tokenEndpoint)
 
 	result, err, _ := xaiRefreshGroup.Do(refreshToken, func() (interface{}, error) {
-		refreshCtx := context.WithoutCancel(ctx)
-		// Without a journal bound by the store, refresh as before. With one,
-		// the grant is claimed first and never replayed after a lost response.
-		journal, journaled := codex.RefreshJournalFromContext(ctx)
-		if !journaled {
-			return a.refreshTokensSingleFlight(refreshCtx, refreshToken, tokenEndpoint)
-		}
-		return codex.JournalRefresh(refreshCtx, journal, ClientID, refreshToken, func() (*TokenData, error) {
-			tokenData, errRefresh := a.refreshTokensSingleFlight(refreshCtx, refreshToken, tokenEndpoint)
-			return tokenData, codex.QualifyRefreshOutcome("response", errRefresh)
-		}, decodeRefreshReceipt)
+		return a.refreshTokensJournaled(context.WithoutCancel(ctx), refreshToken, tokenEndpoint)
 	})
 	if err != nil {
 		return nil, err

@@ -216,7 +216,36 @@ func journalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 		return zero, &RefreshOutcomeUnknownError{Stage: "receipt-chain-limit"}
 	}
 
-	return completeClaimedRefresh(ctx, journal, key, run)
+	value, errRun := run()
+	completeCtx, cancelComplete := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
+	defer cancelComplete()
+	if errRun != nil && IsRefreshPreSendError(errRun) {
+		if errRelease := journal.RefreshRelease(completeCtx, key); errRelease != nil {
+			return zero, errors.Join(errRun, &RefreshOutcomeUnknownError{Stage: "claim-release", Cause: errRelease})
+		}
+		return zero, errRun
+	}
+	doc := ojson.NewDoc(nil)
+	var errSet error
+	if errRun == nil {
+		errSet = doc.Set("value", value)
+	} else {
+		var outcome *RefreshOutcomeUnknownError
+		if errors.As(errRun, &outcome) {
+			errSet = doc.Set("stage", outcome.Stage)
+		} else {
+			errSet = doc.Set("rejected", refreshRejectionCode(errRun))
+		}
+	}
+	if errSet != nil {
+		return zero, &RefreshOutcomeUnknownError{Stage: "receipt-encode", Cause: errSet}
+	}
+	// Use an independent acquisition context for the receipt, just as for the
+	// exchange itself. Caller cancellation must not discard a successful rotation.
+	if errComplete := journal.RefreshComplete(completeCtx, key, doc.Bytes()); errComplete != nil {
+		return zero, errors.Join(errRun, &RefreshOutcomeUnknownError{Stage: "receipt-write", Cause: errComplete})
+	}
+	return value, errRun
 }
 
 func usableRefreshReceipt[T any](value T, expires string) (T, error) {

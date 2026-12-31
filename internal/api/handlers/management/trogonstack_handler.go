@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -104,4 +105,25 @@ func answerConfigSaveError(c *gin.Context, err error) {
 		return
 	}
 	c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to save config: %v", err)})
+}
+
+// forkHandlerState is the part of the Handler only this fork has.
+type forkHandlerState struct {
+	quotaChecker   *quotaUsageChecker
+	quotaCheckerMu sync.Mutex
+	// quotaCheckWake nudges the background quota usage checker after a config reload.
+	quotaCheckWake chan struct{}
+	// savedConfigHash is the source hash of the config file this handler last
+	// stored, which h.cfg already reflects before the reload updates its own.
+	savedConfigHash string
+}
+
+func newForkHandlerState() forkHandlerState {
+	return forkHandlerState{quotaCheckWake: make(chan struct{}, 1)}
+}
+
+// forkConfigReplacedLocked follows a reload of h.cfg. It expects h.mu to be held.
+func (h *Handler) forkConfigReplacedLocked() {
+	h.savedConfigHash = ""
+	h.wakeQuotaUsageChecker()
 }

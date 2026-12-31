@@ -67,13 +67,7 @@ type Handler struct {
 	siwcCommitMu                   sync.Mutex
 	v8AuthUploadMu                 sync.Mutex
 	pluginLoginSaveMu              sync.Mutex
-	quotaChecker                   *quotaUsageChecker
-	quotaCheckerMu                 sync.Mutex
-	// quotaCheckWake nudges the background quota usage checker after a config reload.
-	quotaCheckWake chan struct{}
-	// savedConfigHash is the source hash of the config file this handler last
-	// stored, which h.cfg already reflects before the reload updates its own.
-	savedConfigHash string
+	forkHandlerState
 }
 
 // PluginModelRefreshFunc refreshes model registrations for one plugin without
@@ -98,7 +92,7 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 		cfg:                 cfg.CloneForRuntime(),
 		configFilePath:      configFilePath,
 		failedAttempts:      make(map[string]*attemptInfo),
-		quotaCheckWake:      make(chan struct{}, 1),
+		forkHandlerState:    newForkHandlerState(),
 		authManager:         manager,
 		tokenStore:          sdkAuth.GetTokenStore(),
 		allowRemoteOverride: envSecret != "",
@@ -162,8 +156,7 @@ func (h *Handler) SetConfig(cfg *config.Config) {
 		prevSecretHash = h.cfg.RemoteManagement.SecretKey
 	}
 	h.cfg = cloned
-	h.savedConfigHash = ""
-	h.wakeQuotaUsageChecker()
+	h.forkConfigReplacedLocked()
 	nextSecretHash := ""
 	if cloned != nil {
 		nextSecretHash = cloned.RemoteManagement.SecretKey

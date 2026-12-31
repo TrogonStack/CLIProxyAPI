@@ -587,24 +587,7 @@ func (c *DeviceFlowClient) RefreshToken(ctx context.Context, refreshToken string
 	flightKey := c.tokenURL() + ":" + refreshToken
 
 	result, err, _ := kimiRefreshGroup.Do(flightKey, func() (interface{}, error) {
-		refreshCtx := context.WithoutCancel(ctx)
-		// Without a journal bound by the store, refresh as before. With one,
-		// the grant is claimed first and never replayed after a lost response.
-		journal, journaled := codex.RefreshJournalFromContext(ctx)
-		if !journaled {
-			return c.refreshTokenSingleFlight(refreshCtx, refreshToken)
-		}
-		receipt, errRefresh := codex.JournalRefresh(refreshCtx, journal, kimiClientID, refreshToken, func() (*kimiRefreshReceipt, error) {
-			tokenData, errSend := c.refreshTokenSingleFlight(refreshCtx, refreshToken)
-			if errSend = codex.QualifyRefreshOutcome("response", errSend); errSend != nil {
-				return nil, errSend
-			}
-			return newKimiRefreshReceipt(tokenData), nil
-		}, decodeKimiRefreshReceipt)
-		if errRefresh != nil {
-			return nil, errRefresh
-		}
-		return &receipt.KimiTokenData, nil
+		return c.refreshTokenJournaled(context.WithoutCancel(ctx), refreshToken)
 	})
 	if err != nil {
 		return nil, err

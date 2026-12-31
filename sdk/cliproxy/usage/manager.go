@@ -51,10 +51,6 @@ type Record struct {
 	AuthIndex       string
 	// AccountID stores the optional operator-configured logical account identifier for configured API keys.
 	AccountID string
-	// TurnID identifies the Codex turn that issued the request, empty for other clients.
-	TurnID string
-	// ThreadID is the Codex thread that owns TurnID.
-	ThreadID string
 	// AccessTokenSHA256 identifies the OAuth token version without exposing the token.
 	AccessTokenSHA256 string
 	AuthType          string
@@ -87,6 +83,11 @@ type Record struct {
 	Detail      Detail
 	// ResponseHeaders stores a snapshot of upstream response headers for usage sinks.
 	ResponseHeaders http.Header
+
+	// TurnID identifies the Codex turn that issued the request, empty for other clients.
+	TurnID string
+	// ThreadID is the Codex thread that owns TurnID.
+	ThreadID string
 }
 
 // FailureStreamTruncatedCode marks a locally synthesized failure for an

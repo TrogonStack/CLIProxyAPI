@@ -216,14 +216,7 @@ func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Conte
 		models, formattedMarkdown = codexSpawnAgentModelsAndMarkdownForRequest(ctx, headers, homeEnabled)
 	}
 
-	stripped := false
-	if len(toolPaths) > 0 && formattedMarkdown == "" {
-		// A bound key with no usable model must not keep the model list the client wrote
-		// into the description: it can name credentials the key may not use.
-		if _, restricted := codexAllowedClients(ctx); restricted {
-			stripped = stripCodexSpawnAgentModels(doc, toolPaths)
-		}
-	}
+	stripped := stripModelsForUnusableKey(ctx, doc, toolPaths, formattedMarkdown)
 	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown) || stripped
 }
 
