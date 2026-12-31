@@ -3,12 +3,26 @@
 set -euo pipefail
 source "$MISE_PROJECT_ROOT/.config/mise/lib/git.sh"
 
-branch="sync/$TAG"
-# An open pull request may already carry fixes, so leave its branch alone.
-existing="$(GH_TOKEN="$BARNACLE_TOKEN" gh pr list --state open --head "$branch" --json url --jq '.[0].url // ""')"
+# One branch for every tag, so a newer release updates the open pull request
+# instead of adding another. A closed or merged one is followed by a new one.
+branch="sync/upstream"
+title="chore(sync): merge upstream $TAG"
+bot='41898282+github-actions[bot]@users.noreply.github.com'
+lease=(--force)
+existing="$(GH_TOKEN="$BARNACLE_TOKEN" gh pr list --state open --base main --head "$branch" \
+  --json number,url,isDraft --jq '.[0] // empty | [.number, .url, .isDraft] | @tsv')"
 if [ -n "$existing" ]; then
-  echo "Upstream $TAG is still pending on $existing" >> "$GITHUB_STEP_SUMMARY"
-  exit 1
+  IFS=$'\t' read -r number url draft <<< "$existing"
+  git fetch --no-tags origin "refs/heads/$branch"
+  tip="$(git rev-parse FETCH_HEAD)"
+  # Any other committer means someone started fixing the merge, and replacing
+  # the branch would throw that work away.
+  if [ "$(git log -1 --format=%ce "$tip")" != "$bot" ]; then
+    echo "$url already carries fixes, so it was not updated to upstream $TAG" >> "$GITHUB_STEP_SUMMARY"
+    exit 1
+  fi
+  # Fixes pushed after the check above make the push fail instead of being lost.
+  lease=("--force-with-lease=refs/heads/$branch:$tip")
 fi
 
 if [ "$CONFLICT" = "true" ]; then
@@ -18,10 +32,6 @@ elif [ "$VERIFIED" = "failure" ]; then
 else
   reason="$PUSH_REASON"
 fi
-
-# Pushed as Barnacle so the pull request runs CI and may change workflows.
-# Without an open pull request the branch is stale, so it is replaced.
-git_push_as "$BARNACLE_TOKEN" --force origin "$MERGE_SHA:refs/heads/$branch"
 
 {
   echo "Merging upstream $TAG into main needs a fix before it can land: $reason"
@@ -38,7 +48,22 @@ git_push_as "$BARNACLE_TOKEN" --force origin "$MERGE_SHA:refs/heads/$branch"
   echo
   echo "Fix on this branch, mark it ready, then merge it into main."
 } > "$RUNNER_TEMP/pr-body.txt"
-url="$(GH_TOKEN="$BARNACLE_TOKEN" gh pr create --draft --base main --head "$branch" \
-  --title "chore(sync): merge upstream $TAG" --body-file "$RUNNER_TEMP/pr-body.txt")"
+
+# The replacement is unresolved, even if the previous merge was marked ready.
+if [ -n "$existing" ] && [ "$draft" = "false" ]; then
+  GH_TOKEN="$BARNACLE_TOKEN" gh pr ready "$number" --undo
+fi
+
+# Pushed as Barnacle so the pull request runs CI and may change workflows.
+# Without an open pull request the branch is stale, so it is replaced.
+git_push_as "$BARNACLE_TOKEN" "${lease[@]}" origin "$MERGE_SHA:refs/heads/$branch"
+
+if [ -n "$existing" ]; then
+  GH_TOKEN="$BARNACLE_TOKEN" gh api --silent --method PATCH "repos/$GH_REPO/pulls/$number" \
+    -f title="$title" -F body=@"$RUNNER_TEMP/pr-body.txt"
+else
+  url="$(GH_TOKEN="$BARNACLE_TOKEN" gh pr create --draft --base main --head "$branch" \
+    --title "$title" --body-file "$RUNNER_TEMP/pr-body.txt")"
+fi
 echo "Upstream $TAG is pending on $url" >> "$GITHUB_STEP_SUMMARY"
 exit 1
