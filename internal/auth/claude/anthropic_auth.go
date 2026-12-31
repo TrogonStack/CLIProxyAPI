@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/MoeForge/moego/ojson"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -584,25 +583,6 @@ func (o *ClaudeAuth) RefreshTokens(ctx context.Context, refreshToken string) (*C
 		return nil, fmt.Errorf("token refresh failed: invalid single-flight result")
 	}
 	return tokenData, nil
-}
-
-// decodeRefreshReceipt rebuilds the tokens a successful refresh saved, for
-// replicas that lost the claim.
-func decodeRefreshReceipt(value ojson.Result) (*ClaudeTokenData, error) {
-	if !value.IsObject() || value.Get("access_token").String() == "" || value.Get("expired").String() == "" {
-		return nil, fmt.Errorf("invalid refresh receipt")
-	}
-	return &ClaudeTokenData{
-		AccessToken:      value.Get("access_token").String(),
-		RefreshToken:     value.Get("refresh_token").String(),
-		Email:            value.Get("email").String(),
-		AccountUUID:      value.Get("account_uuid").String(),
-		OrganizationUUID: value.Get("organization_uuid").String(),
-		OrganizationName: value.Get("organization_name").String(),
-		OrganizationType: value.Get("organization_type").String(),
-		RateLimitTier:    value.Get("rate_limit_tier").String(),
-		Expire:           value.Get("expired").String(),
-	}, nil
 }
 
 func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken string) (*ClaudeTokenData, error) {

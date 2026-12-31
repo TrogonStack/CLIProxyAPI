@@ -46,11 +46,6 @@ func (h *GeminiAPIHandler) HandlerType() string {
 	return Gemini
 }
 
-// ModelsForRequest returns the models visible to the request's client key.
-func (h *GeminiAPIHandler) ModelsForRequest(c *gin.Context) []map[string]any {
-	return h.AvailableModelsForRequest(c, "gemini")
-}
-
 // Models returns the Gemini-compatible model metadata supported by this handler.
 func (h *GeminiAPIHandler) Models() []map[string]any {
 	// Get dynamic models from the global registry

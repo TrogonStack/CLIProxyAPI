@@ -20,7 +20,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -1043,11 +1043,6 @@ func NewOpenAIResponsesAPIHandler(apiHandlers *handlers.BaseAPIHandler) *OpenAIR
 // HandlerType returns the identifier for this handler implementation.
 func (h *OpenAIResponsesAPIHandler) HandlerType() string {
 	return OpenaiResponse
-}
-
-// ModelsForRequest returns the models visible to the request's client key.
-func (h *OpenAIResponsesAPIHandler) ModelsForRequest(c *gin.Context) []map[string]any {
-	return h.AvailableModelsForRequest(c, "openai")
 }
 
 // Models returns the OpenAIResponses-compatible model metadata supported by this handler.

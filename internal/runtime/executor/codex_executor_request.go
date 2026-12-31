@@ -203,13 +203,6 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	return nil
 }
 
-func codexNeedsOriginalOAuth(u *neturl.URL) bool {
-	if u == nil || u.Scheme != "https" || u.Host != "chatgpt.com" {
-		return false
-	}
-	return u.Path == "/backend-api/codex/alpha/search" || u.Path == "/backend-api/wham/usage/thread-estimates/query"
-}
-
 // HttpRequest injects Codex credentials into the request and executes it.
 func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth, req *http.Request) (*http.Response, error) {
 	if req == nil {

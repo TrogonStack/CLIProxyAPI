@@ -18,7 +18,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
-	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -226,28 +225,6 @@ func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Conte
 		}
 	}
 	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown) || stripped
-}
-
-// stripCodexSpawnAgentModels removes the "Available model overrides" section from every
-// spawn_agent description and keeps the rest of the description.
-func stripCodexSpawnAgentModels(doc *ojson.Doc, toolPaths []string) bool {
-	changed := false
-	for _, toolPath := range toolPaths {
-		descriptionPath := toolPath + ".description"
-		description := doc.Get(descriptionPath)
-		if description.Type != ojson.String {
-			continue
-		}
-		cleaned, _ := removeCodexSpawnAgentModelSections(description.String())
-		if cleaned == description.String() {
-			continue
-		}
-		if errSet := doc.Set(descriptionPath, cleaned); errSet != nil {
-			return changed
-		}
-		changed = true
-	}
-	return changed
 }
 
 // OptimizeCodexMultiAgentV2Request rewrites an eligible collaboration request and
@@ -495,27 +472,6 @@ func loadCodexCatalogTemplates() (map[string]map[string]any, map[string]any, uin
 	codexCatalogTemplates = templates
 	codexCatalogDefaultTemplate = defaultTemplate
 	return templates, defaultTemplate, revision, nil
-}
-
-// codexAllowedClients returns the credentials a restricted client key may use, and whether
-// the request is restricted at all.
-func codexAllowedClients(ctx context.Context) (map[string]struct{}, bool) {
-	if ctx == nil {
-		return nil, false
-	}
-	ginCtx, ok := ctx.Value("gin").(*gin.Context)
-	if !ok || ginCtx == nil {
-		return nil, false
-	}
-	ids, restricted := sdkaccess.AllowedAuthIDsFromGin(ginCtx)
-	if !restricted {
-		return nil, false
-	}
-	set := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		set[id] = struct{}{}
-	}
-	return set, true
 }
 
 func codexSpawnAgentModelsAndMarkdownForRequest(ctx context.Context, headers http.Header, homeEnabled bool) ([]codexSpawnAgentModel, string) {

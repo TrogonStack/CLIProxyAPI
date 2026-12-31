@@ -52,11 +52,6 @@ func (h *OpenAIAPIHandler) HandlerType() string {
 	return OpenAI
 }
 
-// ModelsForRequest returns the models visible to the request's client key.
-func (h *OpenAIAPIHandler) ModelsForRequest(c *gin.Context) []map[string]any {
-	return h.AvailableModelsForRequest(c, "openai")
-}
-
 // Models returns the OpenAI-compatible model metadata supported by this handler.
 func (h *OpenAIAPIHandler) Models() []map[string]any {
 	// Get dynamic models from the global registry

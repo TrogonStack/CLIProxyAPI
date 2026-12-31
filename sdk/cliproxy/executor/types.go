@@ -24,14 +24,6 @@ const TraceIDMetadataKey = "trace_id"
 // DisallowFreeAuthMetadataKey instructs auth selection to skip known free-tier credentials.
 const DisallowFreeAuthMetadataKey = "disallow_free_auth"
 
-// AllowedAuthsMetadataKey restricts auth selection to the listed credentials. Each item
-// matches a credential ID or file name. Missing or empty means no restriction.
-const AllowedAuthsMetadataKey = "allowed_auths"
-
-// AllowedEmailsMetadataKey carries the compiled account email restriction of the client key
-// (*access.EmailBinding) next to AllowedAuthsMetadataKey. A value of another type fails closed.
-const AllowedEmailsMetadataKey = "allowed_emails"
-
 // RequireImageGenerationMetadataKey marks /v1/images/* requests so auth selection
 // enforces per-credential disable-image-generation eligibility.
 const RequireImageGenerationMetadataKey = "require_image_generation"
