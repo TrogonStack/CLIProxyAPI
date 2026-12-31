@@ -14,6 +14,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/store/natsstore/natstest"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // testServerID keeps the test configs free of a generated identity.
@@ -225,7 +226,7 @@ func TestStorePersistAuthFiles(t *testing.T) {
 	if err := store.auth.Delete(ctx, "uploaded.json"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.auth.Save(ctx, testAuth("uploaded.json", map[string]any{"type": "test", "access_token": "tok-3"})); err != nil {
+	if _, err := store.auth.Save(cliproxyauth.WithAuthCreationIntent(ctx), testAuth("uploaded.json", map[string]any{"type": "test", "access_token": "tok-3"})); err != nil {
 		t.Fatal(err)
 	}
 	if err := other.PersistAuthFiles(ctx, "", stale); !errors.Is(err, ErrConflict) {

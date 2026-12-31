@@ -292,6 +292,7 @@ func (h *Handler) storeUploadedAuthFile(ctx context.Context, file *multipart.Fil
 }
 
 func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) error {
+	ctx = coreauth.WithCredentialReplacement(ctx)
 	if isV8AuthFileMutation(ctx) {
 		return h.writeAuthFileV8(ctx, name, data)
 	}

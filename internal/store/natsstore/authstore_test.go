@@ -236,3 +236,120 @@ func TestAuthStoreSaveKeepsErrorsFreeOfCredentials(t *testing.T) {
 		t.Fatalf("error leaks the credential: %v", err)
 	}
 }
+
+// A replica that has seen a rotation must not write the consumed tokens back,
+// whether its save conflicts or its revision already caught up.
+func TestAuthStoreStaleSaveKeepsRotatedTokens(t *testing.T) {
+	for name, caughtUp := range map[string]bool{"conflict": false, "revision caught up": true} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 2)
+			a, b := stores[0], stores[1]
+			ctx := testContext(t)
+			const id = "rotated.json"
+			if _, err := a.Save(ctx, testAuth(id, map[string]any{"type": "test", "access_token": "at-1", "refresh_token": "rt-1"})); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Snapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.Save(ctx, testAuth(id, map[string]any{"type": "test", "access_token": "at-2", "refresh_token": "rt-2"})); err != nil {
+				t.Fatal(err)
+			}
+			if caughtUp {
+				entry, err := kv.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := b.applyChange(Change{Entry: entry}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := b.Save(ctx, testAuth(id, map[string]any{"type": "test", "access_token": "at-1", "refresh_token": "rt-1", "note": "routine"})); err != nil {
+				t.Fatal(err)
+			}
+			got := storedMetadata(t, kv, id)
+			if got["refresh_token"] != "rt-2" || got["access_token"] != "at-2" {
+				t.Fatalf("stored tokens = %v, %v; the consumed grant came back", got["access_token"], got["refresh_token"])
+			}
+			if got["note"] != "routine" {
+				t.Fatalf("the routine change was lost: %v", got)
+			}
+			// Tokens nobody has seen are a newer refresh and win.
+			if _, err := b.Save(ctx, testAuth(id, map[string]any{"type": "test", "access_token": "at-3", "refresh_token": "rt-3"})); err != nil {
+				t.Fatal(err)
+			}
+			if got := storedMetadata(t, kv, id); got["refresh_token"] != "rt-3" {
+				t.Fatalf("a newer refresh was dropped: %v", got["refresh_token"])
+			}
+		})
+	}
+}
+
+func TestAuthStoreRoutineSaveDoesNotResurrectARemoteDelete(t *testing.T) {
+	stores, kv := newAuthStores(t, 2)
+	a, b := stores[0], stores[1]
+	ctx := testContext(t)
+	const id = "compromised.json"
+	auth := func() *cliproxyauth.Auth {
+		return testAuth(id, map[string]any{"type": "test", "access_token": "at-1"})
+	}
+	if _, err := a.Save(ctx, auth()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := kv.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Delete(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.applyChange(Change{Entry: Entry{ID: id, Revision: entry.Revision + 1}, Deleted: true}); err != nil {
+		t.Fatal(err)
+	}
+	for name, store := range map[string]*AuthStore{"observer": b, "deleter": a} {
+		if _, err := store.Save(ctx, auth()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := kv.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: a routine save brought the deleted credential back (%v)", name, err)
+		}
+	}
+	// Signing in again is an intentional creation.
+	if _, err := b.Save(cliproxyauth.WithAuthCreationIntent(ctx), auth()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Get(ctx, id); err != nil {
+		t.Fatalf("a new sign-in was refused: %v", err)
+	}
+}
+
+// Uploading a file that was stored before is a choice, not a stale save.
+func TestAuthStoreUploadOfEarlierCredentialsWins(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	store := stores[0]
+	const id = "account.json"
+	account := func(name string) *cliproxyauth.Auth {
+		return testAuth(id, map[string]any{"type": "test", "email": name, "access_token": "at-" + name, "refresh_token": "rt-" + name})
+	}
+	upload := cliproxyauth.WithCredentialReplacement(testContext(t))
+	for _, name := range []string{"first", "second", "first"} {
+		if _, err := store.Save(upload, account(name)); err != nil {
+			t.Fatal(err)
+		}
+		if got := storedMetadata(t, kv, id); got["email"] != name || got["refresh_token"] != "rt-"+name {
+			t.Fatalf("after uploading %s the store holds %v with %v", name, got["email"], got["refresh_token"])
+		}
+	}
+	if err := store.Delete(upload, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Save(upload, account("first")); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedMetadata(t, kv, id); got["email"] != "first" {
+		t.Fatalf("an upload after a delete was dropped: %v", got)
+	}
+}
