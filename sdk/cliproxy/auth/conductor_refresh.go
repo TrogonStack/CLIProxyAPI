@@ -490,18 +490,17 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 		return nil, false
 	}
 	job.running = true
-	return m.trackAutoRefreshLocked(), true
-}
-
-// trackAutoRefreshLocked counts a background refresh that StopAutoRefreshContext
-// waits for, until the returned function is called. It expects m.mu to be held.
-func (m *Manager) trackAutoRefreshLocked() func() {
 	m.autoRefreshInFlight++
 	if m.autoRefreshIdleCh == nil {
 		m.autoRefreshIdleCh = make(chan struct{})
 	}
 	var once sync.Once
-	return func() { once.Do(m.finishAutoRefreshInFlight) }
+	release := func() {
+		once.Do(func() {
+			m.finishAutoRefreshInFlight()
+		})
+	}
+	return release, true
 }
 
 func (m *Manager) finishAutoRefreshInFlight() {
@@ -2210,11 +2209,17 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if exec == nil && plugin == nil {
 		return nil, errors.New("auth or executor not found")
 	}
-	// A plugin refresh sends the grant itself, so no journal can guard it.
-	if plugin == nil {
-		var errJournal error
-		if ctx, errJournal = bindRefreshJournal(ctx, store, auth, exec); errJournal != nil {
-			return nil, errJournal
+	if plugin == nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		if resolver, okResolver := store.(interface {
+			RefreshJournalFor(*Auth) (codex.RefreshJournal, error)
+		}); okResolver {
+			journal, errJournal := resolver.RefreshJournalFor(auth)
+			if errJournal != nil {
+				return nil, fmt.Errorf("resolve credential refresh journal: %w", errJournal)
+			}
+			ctx = codex.WithRefreshJournal(ctx, journal)
+		} else if journal, okJournal := store.(codex.RefreshJournal); okJournal {
+			ctx = codex.WithRefreshJournal(ctx, journal)
 		}
 	}
 	if registrationEpoch != 0 && auth.RegistrationEpoch != registrationEpoch {
@@ -2229,14 +2234,14 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if credentialVersion != 0 && failedAccessToken != "" {
 		m.markRejectedAccessToken(id, failedAccessToken)
 	}
-	// A request that needs a usable token now refreshes even when another
-	// replica holds the lease; the grant is reusable, so it only costs a call.
-	needed := forceRefresh || failedAccessToken != "" || !isBackgroundRefreshContext(ctx)
-	release, leaseHeld := acquireRefreshLease(ctx, store, auth, exec, needed)
-	if leaseHeld {
+	ctx, releaseShared, refreshedElsewhere, errShared := m.guardSharedRefresh(ctx, store, auth, exec, plugin != nil, failedAccessToken)
+	if errShared != nil {
+		return nil, errShared
+	}
+	if refreshedElsewhere {
 		return auth.Clone(), nil
 	}
-	defer release()
+	defer releaseShared()
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
 	}

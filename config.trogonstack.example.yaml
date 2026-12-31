@@ -1,0 +1,76 @@
+# Settings that only this fork has. config.example.yaml documents everything else;
+# copy what you need from here into the same sections of your config.
+
+config-version: 8
+
+access:
+  api-keys:
+    - "your-api-key-1"
+    # A key can be bound to specific credentials with the mapping form. Requests that
+    # authenticate with a bound key are only ever served by the listed credentials
+    # (selection, retries, failover, session affinity and websocket continuity all stay
+    # inside the set), and /v1/models, /v1beta/models and the Claude models list only show
+    # the models those credentials serve. Plain-string keys stay unrestricted.
+    #
+    # Each `auths` item is a credential ID or an auth file name, matched exactly (case
+    # sensitive, no basename matching, no wildcards). `emails` binds the key to every
+    # credential whose account email matches one item, so credentials added later join
+    # without config edits. An item sets exactly one of `domain` (the part after the last
+    # `@` equals it, `+` aliases included, subdomains and lookalike domains do not match)
+    # or `equals` (one full address). Both compare case-insensitively. A credential with
+    # no email never matches. A credential is allowed when it matches any `auths` item or
+    # any `emails` item. An item may also list `providers` (for example `[codex, xai]`) to
+    # match only credentials of those providers; omitted or empty means any provider, so a
+    # person with logins on several providers is not pulled in wholesale. An empty or malformed `emails` item is rejected at load. Credentials declared in this file (for example
+    # codex-api-key entries) have generated IDs and are matched by ID only. An empty
+    # `auths` list is rejected, unknown fields (anything but `key`, `auths` and `emails`) are rejected,
+    # and a key listed twice is a config error, so a binding is never dropped silently.
+    # The spawn_agent model list and /v1/analytics/codex/turn-costs are scoped to the
+    # key's credentials too.
+    # A bound key that matches no credential gets no models and no successful requests.
+    # Bound keys are not supported in Home mode: they are refused there instead of
+    # silently ignoring the binding.
+    #
+    # - key: "personal-key"
+    #   auths: ["codex-personal.json", "claude-personal.json"]
+    # - key: "work-key"
+    #   auths: ["codex-work.json"]
+    # - key: "team-key"
+    #   auths: ["claude-team.json"]
+    #   emails:
+    #     - domain: "example.com"
+    #     - equals: "someone@example.org"
+    #       providers: ["codex", "xai"]
+
+routing:
+  cooldown:
+    # Background check of provider usage endpoints for Claude and Codex credentials benched by a quota cooldown.
+    # When the usage endpoint proves every quota window still has capacity, the stale cooldown is released.
+    # Go duration string, for example "30m". Empty or "0" (default) disables the check.
+    # Values below 5m are raised to 5m. Credentials whose cooldown ends sooner than the interval are skipped.
+    # Not run when the home control plane is enabled. Changes apply on config reload.
+    quota-usage-check-interval: "0"
+
+observability:
+  # Serves POST /v1/analytics/codex/turn-costs so Codex can show the USD cost of each turn.
+  # Usage per turn is kept in a bounded in-memory store (24h TTL, capped entries) and is lost on restart.
+  codex-turn-costs:
+    # Default: true. When false the endpoint returns 404 and Codex stops asking.
+    enabled: true
+    # Default: true. Prefer ChatGPT's own estimate for each turn, fetched with the credential that
+    # served it. Accounts without access (403) and turns it has not settled use the local prices.
+    upstream-estimates: true
+    # How long an account's probe result is remembered (Go duration). An account is probed by its
+    # first real query, because a plan type does not predict access; a 403 stops further
+    # upstream calls for it until this expires. Default: 2160h (90 days).
+    # forbidden-ttl: 2160h
+    # Where probe results are persisted (sha256 of the account id, status, check time).
+    # Default: turncost-state.json next to auth-dir. A missing or unwritable file is tolerated.
+    # state-file: /path/to/turncost-state.json
+    # Optional per-model USD prices per 1M tokens that add to or override the built-in table.
+    # Models with no price (built-in or here) are reported as pending.
+    # prices:
+    #   gpt-5.5:
+    #     input: 5.00
+    #     cached-input: 0.50
+    #     output: 30.00

@@ -37,6 +37,17 @@ type RefreshDispatcher interface {
 	RequestRefresh(ctx context.Context, req RefreshRequest) error
 }
 
+// sharedRefreshState is the part of the Manager that shares refreshes between
+// replicas. It is guarded by the manager's mu.
+type sharedRefreshState struct {
+	// refreshDispatcher, when set, takes the refreshes the scheduler finds due
+	// in place of refreshing inline.
+	refreshDispatcher RefreshDispatcher
+	// refreshRequested is how long each credential was parked when its refresh
+	// was handed to the dispatcher.
+	refreshRequested map[string]time.Time
+}
+
 // RefreshQueueHost is implemented by a store whose replicas share a refresh
 // queue. The manager then asks the queue for the refreshes its scheduler finds
 // due, and serves the requests it is given, instead of refreshing inline.

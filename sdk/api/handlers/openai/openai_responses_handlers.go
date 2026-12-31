@@ -1045,11 +1045,6 @@ func (h *OpenAIResponsesAPIHandler) HandlerType() string {
 	return OpenaiResponse
 }
 
-// ModelsForRequest returns the models visible to the request's client key.
-func (h *OpenAIResponsesAPIHandler) ModelsForRequest(c *gin.Context) []map[string]any {
-	return h.AvailableModelsForRequest(c, "openai")
-}
-
 // Models returns the OpenAIResponses-compatible model metadata supported by this handler.
 func (h *OpenAIResponsesAPIHandler) Models() []map[string]any {
 	// Get dynamic models from the global registry
@@ -1337,7 +1332,12 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	defer stopWaitKeepAlive()
 
 	isCodexClient := isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)
-	framer := &responsesSSEFramer{failureEvent: "response.failed", isCodexClient: isCodexClient, canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) }}
+	failureEvent := "error"
+	if isCodexClient {
+		failureEvent = "response.failed"
+	}
+	failureEvent = streamFailureEvent
+	framer := &responsesSSEFramer{failureEvent: failureEvent, isCodexClient: isCodexClient, canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) }}
 	var initialOutput bytes.Buffer
 
 	// Peek at the first complete SSE data frame.
@@ -1688,11 +1688,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 	if framer == nil {
 		framer = &responsesSSEFramer{}
 	}
-	// A failure after the stream has started is reported as response.failed for
-	// every client, as the OpenAI Responses API does; clients that only parse the
-	// terminal events (Codex) otherwise ignore it and see a bare disconnect.
-	framer.failureEvent = "response.failed"
-	framer.isCodexClient = isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)
+	if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
+		framer.failureEvent = "response.failed"
+		framer.isCodexClient = true
+	} else {
+		framer.failureEvent = "error"
+		framer.isCodexClient = false
+	}
+	framer.failureEvent = streamFailureEvent
 	// Initial frames have already been written and flushed by the caller.
 	if framer.writeErr != nil {
 		cancel(framer.writeErr)
@@ -1732,8 +1735,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		if origSeq := ojson.Get(errText, "sequence_number"); origSeq.Exists() {
 			seq = int(origSeq.Int())
 		}
-		chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, seq)
-		_, _ = fmt.Fprintf(c.Writer, "\nevent: response.failed\ndata: %s\n\n", string(chunk))
+		if reportsStreamFailure || isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
+			chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, seq)
+			_, _ = fmt.Fprintf(c.Writer, "\nevent: response.failed\ndata: %s\n\n", string(chunk))
+			return
+		}
+		chunk := handlers.BuildOpenAIResponsesStreamErrorChunk(status, errText, seq)
+		_, _ = fmt.Fprintf(c.Writer, "\nevent: error\ndata: %s\n\n", string(chunk))
 	}
 
 	h.ForwardStream(c, flusher, cancel, data, errs, handlers.StreamForwardOptions{

@@ -80,9 +80,6 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.TransientErrorCooldownSeconds != newCfg.TransientErrorCooldownSeconds {
 		changes = append(changes, fmt.Sprintf("transient-error-cooldown-seconds: %d -> %d", oldCfg.TransientErrorCooldownSeconds, newCfg.TransientErrorCooldownSeconds))
 	}
-	if oldCfg.QuotaUsageCheckInterval != newCfg.QuotaUsageCheckInterval {
-		changes = append(changes, fmt.Sprintf("quota-usage-check-interval: %q -> %q", oldCfg.QuotaUsageCheckInterval, newCfg.QuotaUsageCheckInterval))
-	}
 	if oldCfg.CooldownStatusCode != newCfg.CooldownStatusCode {
 		changes = append(changes, fmt.Sprintf("cooldown-status-code: %d -> %d", oldCfg.CooldownStatusCode, newCfg.CooldownStatusCode))
 	}
@@ -719,25 +716,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		}
 	}
 
-	return changes
-}
-
-func apiKeyEntriesEqual(a, b []config.APIKeyEntry) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if strings.TrimSpace(a[i].Key) != strings.TrimSpace(b[i].Key) {
-			return false
-		}
-		if !reflect.DeepEqual(trimStrings(a[i].Auths), trimStrings(b[i].Auths)) {
-			return false
-		}
-		if !reflect.DeepEqual(a[i].Emails, b[i].Emails) {
-			return false
-		}
-	}
-	return true
+	return appendForkConfigChanges(changes, oldCfg, newCfg)
 }
 
 func equalRequestScopedErrorRules(a, b []config.RequestScopedErrorRule) bool {

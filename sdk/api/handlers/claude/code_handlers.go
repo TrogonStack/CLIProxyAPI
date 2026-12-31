@@ -58,11 +58,6 @@ func (h *ClaudeCodeAPIHandler) HandlerType() string {
 	return Claude
 }
 
-// ModelsForRequest returns the models visible to the request's client key.
-func (h *ClaudeCodeAPIHandler) ModelsForRequest(c *gin.Context) []map[string]any {
-	return h.AvailableModelsForRequest(c, "claude")
-}
-
 // Models returns a list of models supported by this handler.
 func (h *ClaudeCodeAPIHandler) Models() []map[string]any {
 	// Get dynamic models from the global registry

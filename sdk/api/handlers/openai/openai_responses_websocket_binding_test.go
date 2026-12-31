@@ -24,7 +24,7 @@ func (p *reboundWebsocketAccessProvider) Authenticate(_ context.Context, _ *http
 	return &sdkaccess.Result{Principal: "key-1", Provider: p.Identifier(), AllowedAuths: allowed}, nil
 }
 
-func TestWebsocketTurnResultExposesCurrentBindingWithoutTouchingContext(t *testing.T) {
+func TestWebsocketTurnRefusesAChangedBindingWithoutTouchingContext(t *testing.T) {
 	provider := &reboundWebsocketAccessProvider{}
 	provider.allowed.Store([]string{"cred-a.json"})
 	access := sdkaccess.NewManager()
@@ -37,21 +37,19 @@ func TestWebsocketTurnResultExposesCurrentBindingWithoutTouchingContext(t *testi
 	c.Set(sdkaccess.AllowedAuthsContextKey, []string{"cred-a.json"})
 	turn := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 
-	result, errAuth := h.authenticateResponsesWebsocketTurnResult(c, turn, []byte(`{}`), "gpt-5.5", false)
-	if errAuth != nil || result == nil {
-		t.Fatalf("turn auth: result=%v err=%v", result, errAuth)
-	}
-	if !sameAllowedAuths(result.AllowedAuths, []string{"cred-a.json"}) {
-		t.Fatalf("binding = %v, want cred-a.json", result.AllowedAuths)
+	bound := turnBindingOf(c)
+	principal, errAuth := h.authenticateBoundTurn(c, turn, []byte(`{}`), "gpt-5.5", "key-1", bound)
+	if errAuth != nil || principal != "key-1" {
+		t.Fatalf("turn auth: principal=%q err=%v", principal, errAuth)
 	}
 
 	provider.allowed.Store([]string{"cred-b.json"})
-	result, errAuth = h.authenticateResponsesWebsocketTurnResult(c, turn, []byte(`{}`), "gpt-5.5", false)
-	if errAuth != nil || result == nil {
-		t.Fatalf("turn auth after rebind: result=%v err=%v", result, errAuth)
+	if principal, errAuth = h.authenticateBoundTurn(c, turn, []byte(`{}`), "gpt-5.5", "key-1", bound); errAuth == nil || errAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("a rebound frame rode the stale binding: principal=%q err=%v", principal, errAuth)
 	}
-	if sameAllowedAuths(result.AllowedAuths, []string{"cred-a.json"}) {
-		t.Fatalf("rebound frame still reports the stale binding %v", result.AllowedAuths)
+	// Another principal is reported as such, for the caller to refuse.
+	if principal, errAuth = h.authenticateBoundTurn(c, turn, []byte(`{}`), "gpt-5.5", "key-0", bound); errAuth != nil || principal != "key-1" {
+		t.Fatalf("turn auth of another principal: principal=%q err=%v", principal, errAuth)
 	}
 	if got := sdkaccess.AllowedAuthsFromGin(c); len(got) != 1 || got[0] != "cred-a.json" {
 		t.Fatalf("a follow-up frame rewrote the shared gin restriction: %v", got)

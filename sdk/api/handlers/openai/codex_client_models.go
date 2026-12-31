@@ -6,10 +6,6 @@ import (
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
 )
 
-func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) map[string]any {
-	return h.codexClientModelsResponseFor(h.Models(), clientVersion...)
-}
-
 func (h *OpenAIAPIHandler) codexClientModelsResponseFor(models []map[string]any, clientVersion ...string) map[string]any {
 	version := ""
 	if len(clientVersion) > 0 {

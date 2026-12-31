@@ -157,8 +157,6 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		isNativeKey:      isNativeKey,
 		sessionID:        sessionID,
 		parentSessionID:  parentSessionID,
-		turnID:           clientMeta.TurnID,
-		threadID:         clientMeta.ThreadID,
 		source:           resolveUsageSource(auth, apiKey),
 		authType:         resolveUsageAuthType(auth),
 		reasoning:        usage.ReasoningEffortFromContext(ctx),
@@ -173,6 +171,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
 		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, requestScopedCfg)
 	}
+	reporter.turnID, reporter.threadID = clientMeta.TurnID, clientMeta.ThreadID
 	return reporter
 }
 
@@ -453,13 +452,7 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 		return
 	}
 	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
-	// WebSocket frames carry their own turn id; the handshake header only names the first turn.
-	if turnID := usage.TurnIDFromRequestBody(payload); turnID != "" {
-		r.turnID = turnID
-	}
-	if threadID := usage.ThreadIDFromRequestBody(payload); threadID != "" {
-		r.threadID = threadID
-	}
+	r.noteTurn(payload)
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 

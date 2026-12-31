@@ -23,7 +23,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
-	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -459,12 +458,7 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if disallowFreeAuthFromContext(ctx) {
 		meta[coreexecutor.DisallowFreeAuthMetadataKey] = true
 	}
-	if allowedAuths := AllowedAuthsFromContext(ctx); len(allowedAuths) > 0 {
-		meta[coreexecutor.AllowedAuthsMetadataKey] = allowedAuths
-	}
-	if emails := AllowedEmailsFromContext(ctx); emails != nil {
-		meta[coreexecutor.AllowedEmailsMetadataKey] = emails
-	}
+	addKeyBindingMetadata(ctx, meta)
 	if requireImageGen, globalDisabledAll := imageGenerationEligibilityFromContext(ctx); requireImageGen {
 		meta[coreexecutor.RequireImageGenerationMetadataKey] = true
 		if globalDisabledAll {
@@ -473,34 +467,6 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	}
 	return meta
 }
-
-// AllowedAuthsFromContext returns the credential restriction of the authenticated
-// client key carried by the gin context in ctx. Empty means unrestricted.
-func AllowedAuthsFromContext(ctx context.Context) []string {
-	if ctx == nil {
-		return nil
-	}
-	ginCtx, ok := ctx.Value("gin").(*gin.Context)
-	if !ok || ginCtx == nil {
-		return nil
-	}
-	return allowedAuthsFromGin(ginCtx)
-}
-
-// AllowedEmailsFromContext returns the compiled account email restriction of the
-// authenticated client key carried by the gin context in ctx, or nil.
-func AllowedEmailsFromContext(ctx context.Context) *sdkaccess.EmailBinding {
-	if ctx == nil {
-		return nil
-	}
-	ginCtx, ok := ctx.Value("gin").(*gin.Context)
-	if !ok || ginCtx == nil {
-		return nil
-	}
-	return sdkaccess.AllowedEmailsFromGin(ginCtx)
-}
-
-func allowedAuthsFromGin(c *gin.Context) []string { return sdkaccess.AllowedAuthsFromGin(c) }
 
 func requestClientIP(request *http.Request) string {
 	if request == nil {

@@ -1414,20 +1414,6 @@ func (s *Server) handleHomeGeminiModel(c *gin.Context) {
 	})
 }
 
-// availableModelInfosForRequest lists model metadata visible to the request's client key.
-func (s *Server) availableModelInfosForRequest(c *gin.Context) []*registry.ModelInfo {
-	modelRegistry := registry.GetGlobalRegistry()
-	refs := sdkaccess.AllowedAuthsFromGin(c)
-	emails := sdkaccess.AllowedEmailsFromGin(c)
-	if len(refs) == 0 && emails == nil {
-		return modelRegistry.GetAvailableModelInfos()
-	}
-	if s == nil || s.handlers == nil || s.handlers.AuthManager == nil {
-		return nil
-	}
-	return modelRegistry.GetAvailableModelInfosForClients(s.handlers.AuthManager.AllowedAuthIDsFor(refs, emails))
-}
-
 func (s *Server) loadHomeModelEntries(c *gin.Context) ([]homeModelEntry, bool) {
 	if s == nil || c == nil || c.Request == nil {
 		return nil, false
@@ -1857,19 +1843,4 @@ func homeModelInt64Value(model map[string]any, keys ...string) int64 {
 		}
 	}
 	return 0
-}
-
-// turnCostScope limits the turn-cost endpoint to turns served by the credentials a bound
-// client key may use. Turns outside the binding read as pending, and Home mode, which
-// cannot enforce a binding, exposes none of them.
-func (s *Server) turnCostScope(c *gin.Context) turncost.Scope {
-	refs := sdkaccess.AllowedAuthsFromGin(c)
-	emails := sdkaccess.AllowedEmailsFromGin(c)
-	if len(refs) == 0 && emails == nil {
-		return nil
-	}
-	if s == nil || s.handlers == nil || s.handlers.AuthManager == nil || s.handlers.AuthManager.HomeEnabled() {
-		return turncost.AuthIDScope(nil)
-	}
-	return turncost.AuthIDScope(s.handlers.AuthManager.AllowedAuthIDsFor(refs, emails))
 }
