@@ -89,7 +89,7 @@ func TestCheckConfigValidTLSAndLegacyLayout(t *testing.T) {
 	dir := t.TempDir()
 	certPath, keyPath := writeSelfSignedTLSPair(t, dir)
 	cfgPath := filepath.Join(dir, "legacy.yaml")
-	raw := "host: 127.0.0.1\nport: 8317\nproxy-url: socks5h://user:secret-pass@127.0.0.1:1080\ntls:\n  enable: true\n  cert: " + certPath + "\n  key: " + keyPath + "\napi-keys:\n  - k1\n  - k1\nrouting:\n  strategy: wrr\n  session-affinity: true\n  session-affinity-ttl: 45m\n  session-affinity-rebind-on: quota\ncooldown-status-code: 503\nclaude-api-key:\n  - api-key: sk-ant-secret\n    base-url: https://api.anthropic.com\n    fingerprint-profile: claude-code-cli\n    cloak:\n      entrypoint: sdk-cli\n      cache-ttl: 1h\n"
+	raw := "host: 127.0.0.1\nport: 8317\nproxy-url: socks5h://user:secret-pass@127.0.0.1:1080\ntls:\n  enable: true\n  cert: " + certPath + "\n  key: " + keyPath + "\napi-keys:\n  - k1\nrouting:\n  strategy: wrr\n  session-affinity: true\n  session-affinity-ttl: 45m\n  session-affinity-rebind-on: quota\ncooldown-status-code: 503\nclaude-api-key:\n  - api-key: sk-ant-secret\n    base-url: https://api.anthropic.com\n    fingerprint-profile: claude-code-cli\n    cloak:\n      entrypoint: sdk-cli\n      cache-ttl: 1h\n"
 	if errWrite := os.WriteFile(cfgPath, []byte(raw), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}

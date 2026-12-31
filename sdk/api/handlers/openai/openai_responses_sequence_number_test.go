@@ -281,7 +281,7 @@ func TestForwardResponsesStream_RenumbersTerminalErrorAfterFilteredMetadata(t *t
 
 	got := parseResponsesSSEEvents(t, recorder.Body.String())
 	assertEventSequences(t, got,
-		[]string{"response.created", "response.in_progress", "error"},
+		[]string{"response.created", "response.in_progress", "response.failed"},
 		[]int64{0, 1, 2},
 	)
 }

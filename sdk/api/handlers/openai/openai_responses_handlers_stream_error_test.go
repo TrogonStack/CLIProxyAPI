@@ -756,12 +756,12 @@ func TestForwardResponsesStreamUsesResponseFailedForConfiguredExtraUserAgents(t 
 			wantFailedEvt: true,
 		},
 		{
-			name: "unconfigured desktop app stays non-codex",
+			name: "unconfigured desktop app also gets response.failed",
 			headers: map[string]string{
 				"Originator": "other_desktop",
 				"User-Agent": "other_desktop/1.0.0",
 			},
-			wantFailedEvt: false,
+			wantFailedEvt: true,
 		},
 	}
 
