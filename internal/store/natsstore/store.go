@@ -31,6 +31,7 @@ type Store struct {
 	replicaID  string
 	auth       *AuthStore
 	config     *ConfigStore
+	journal    *RefreshJournal
 	spoolRoot  string
 	configPath string
 	// optionalConfig lets the store start before a usable config exists.
@@ -77,6 +78,7 @@ func NewStore(nc *nats.Conn, boot *Bootstrapped, settings StoreSettings, spoolDi
 		replicaID:  replicaID,
 		auth:       auth,
 		config:     cfg,
+		journal:    NewRefreshJournal(NewKV(settings.BucketName(BucketRefresh), boot.Bucket(settings, BucketRefresh), origin)),
 		spoolRoot:  root,
 		configPath: filepath.Join(configDir, "config.yaml"),
 	}, nil
