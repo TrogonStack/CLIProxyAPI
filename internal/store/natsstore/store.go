@@ -317,6 +317,58 @@ func (s *Store) PersistConfig(ctx context.Context) error {
 	return nil
 }
 
+// EditConfig runs write, which changes the spool config file, and stores the
+// result before returning. No watched change reaches the file in between, so
+// write sees the config the edit is checked against. A lost compare-and-swap is
+// reported as a ConflictError, for callers that must tell their user the edit
+// did not land, and the spool then adopts the config that won, so the next edit
+// builds on it. An error from write is returned as is and stores nothing.
+func (s *Store) EditConfig(ctx context.Context, write func() error) error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if err := write(); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(s.configPath)
+	if err != nil {
+		return fmt.Errorf("nats store: read config file: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	// Store what the startup rewrites make of the file, so a hand edit cannot
+	// share a plaintext secret or drop the server ID the replicas agreed on.
+	data, err = config.PrepareConfigFileForUploadWithOptional(s.configPath, s.optionalConfig)
+	if err != nil {
+		return fmt.Errorf("nats store: prepare config: %w", err)
+	}
+	if data == nil {
+		return nil
+	}
+	s.mu.Lock()
+	unchanged := bytes.Equal(s.configData, []byte(normalizeLineEndings(string(data))))
+	s.mu.Unlock()
+	if unchanged {
+		return nil
+	}
+	_, err = s.config.Write(ctx, data)
+	if err == nil {
+		s.rememberConfig(data)
+		return nil
+	}
+	if !errors.Is(err, ErrConflict) {
+		return fmt.Errorf("nats store: commit config: %w", err)
+	}
+	remote, _, errRead := s.config.Read(ctx)
+	if errRead != nil {
+		return fmt.Errorf("nats store: adopt the winning config: %w", errRead)
+	}
+	if errWrite := s.writeConfigFile(remote); errWrite != nil {
+		return errWrite
+	}
+	return err
+}
+
 // PersistAuthFiles stores the given spool credential files in the bucket, and
 // removes the credentials whose files are gone or empty.
 func (s *Store) PersistAuthFiles(ctx context.Context, _ string, paths ...string) error {

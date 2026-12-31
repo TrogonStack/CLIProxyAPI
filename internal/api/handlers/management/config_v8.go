@@ -245,7 +245,14 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	data = normalized
 	// Save the validated canonical tree directly: projecting runtime defaults
 	// back onto it loses explicit nulls, empty maps, and opaque plugin settings.
-	saved, errSave := config.WriteConfigFileCAS(h.configFilePath, onDisk, data)
+	var (
+		saved   *config.ConfigFileSnapshot
+		errSave error
+	)
+	errEdit := h.editConfigFile(c.Request.Context(), func() error {
+		saved, errSave = config.WriteConfigFileCAS(h.configFilePath, onDisk, data)
+		return errSave
+	})
 	if errors.Is(errSave, config.ErrConfigFileChanged) {
 		if current, errCurrent := config.ReadConfigFileSnapshot(h.configFilePath); errCurrent == nil {
 			c.Header("ETag", configV8ETag(current.SourceHash()))
@@ -259,6 +266,10 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	}
 	if errSave != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errSave.Error()})
+		return
+	}
+	if errEdit != nil {
+		answerConfigSaveError(c, errEdit)
 		return
 	}
 	// Emit migration warnings only after the migrated document is persisted
