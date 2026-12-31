@@ -100,6 +100,11 @@ func (l *authAutoRefreshLoop) worker(ctx context.Context) {
 				continue
 			}
 			if release, ok := l.manager.beginAutoRefreshJob(ctx, job); ok {
+				if retryAt, settled := l.manager.dispatchRefresh(ctx, job); settled {
+					release()
+					l.manager.finishRefreshJob(job, retryAt, false)
+					continue
+				}
 				func() {
 					defer release()
 					refreshCtx := withAutoRefreshPersistDone(withBackgroundRefresh(ctx), release)

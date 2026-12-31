@@ -101,6 +101,7 @@ func (m *Manager) StartAutoRefresh(parent context.Context, interval time.Duratio
 	m.refreshCancel = cancelCtx
 	m.refreshLoop = loop
 	m.mu.Unlock()
+	m.startRefreshQueue(ctx)
 
 	loop.rebuild(time.Now())
 	go loop.run(ctx)
@@ -116,6 +117,7 @@ func (m *Manager) StopAutoRefresh() {
 	cancel := m.refreshCancel
 	m.refreshCancel = nil
 	m.refreshLoop = nil
+	m.refreshDispatcher = nil
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -488,17 +490,18 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 		return nil, false
 	}
 	job.running = true
+	return m.trackAutoRefreshLocked(), true
+}
+
+// trackAutoRefreshLocked counts a background refresh that StopAutoRefreshContext
+// waits for, until the returned function is called. It expects m.mu to be held.
+func (m *Manager) trackAutoRefreshLocked() func() {
 	m.autoRefreshInFlight++
 	if m.autoRefreshIdleCh == nil {
 		m.autoRefreshIdleCh = make(chan struct{})
 	}
 	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			m.finishAutoRefreshInFlight()
-		})
-	}
-	return release, true
+	return func() { once.Do(m.finishAutoRefreshInFlight) }
 }
 
 func (m *Manager) finishAutoRefreshInFlight() {
