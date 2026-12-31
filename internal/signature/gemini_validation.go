@@ -322,7 +322,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 		parts.ForEach(func(partIndex, part ojson.Result) bool {
 			j := int(partIndex.Int())
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, i, j)
-			if call := geminiPartFunctionCall(part); call.Exists() {
+			if call := geminiPartFunctionCall(part); call.IsObject() {
 				if call.Get("name").String() == "" {
 					validationErr = fmt.Errorf("%s: missing functionCall.name", partPath)
 					return false
@@ -333,7 +333,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 					path: partPath,
 				})
 			}
-			if response := geminiPartFunctionResponse(part); response.Exists() {
+			if response := geminiPartFunctionResponse(part); response.IsObject() {
 				responses = append(responses, geminiFunctionResponseRef{
 					part: part,
 					path: partPath,
@@ -630,6 +630,18 @@ func IsGeminiVertexBareTinkSignature(rawSignature string) bool {
 	return err == nil && info.Envelope == GeminiThoughtSignatureEnvelopeBareTink
 }
 
+// IsGeminiProtobufField2Signature reports whether rawSignature is a Gemini
+// protobuf field-2 -> field-1 wrapped thought signature emitted by AI Studio
+// or the Gemini API. Official Google Vertex AI endpoints reject this envelope
+// and require either Vertex bare-Tink signatures or the bypass sentinel.
+func IsGeminiProtobufField2Signature(rawSignature string) bool {
+	info, err := InspectGeminiThoughtSignature(
+		SignaturePayloadWithoutProviderPrefix(rawSignature),
+		GeminiThoughtSignatureValidationOptions{RequireKnownEnvelope: true},
+	)
+	return err == nil && info.Envelope == GeminiThoughtSignatureEnvelopeProtobufField2
+}
+
 type geminiEnvelopeInfo struct {
 	RecordCount      int
 	OpaquePayloadLen int
@@ -767,22 +779,31 @@ func isASCIIUUIDBytes(decoded []byte) bool {
 }
 
 func geminiPartFunctionCall(part ojson.Result) ojson.Result {
-	if call := part.Get("functionCall"); call.Exists() {
+	if call := part.Get("functionCall"); call.IsObject() {
 		return call
 	}
-	return part.Get("function_call")
+	if call := part.Get("function_call"); call.IsObject() {
+		return call
+	}
+	return ojson.Result{}
 }
 
 func geminiPartFunctionResponse(part ojson.Result) ojson.Result {
-	if response := part.Get("functionResponse"); response.Exists() {
+	if response := part.Get("functionResponse"); response.IsObject() {
 		return response
 	}
-	return part.Get("function_response")
+	if response := part.Get("function_response"); response.IsObject() {
+		return response
+	}
+	return ojson.Result{}
 }
 
 func geminiContents(inputRawJSON []byte) (ojson.Result, string) {
-	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.Exists() {
+	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.IsArray() {
 		return contents, "contents"
 	}
-	return util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"), "request.contents"
+	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"); contents.IsArray() {
+		return contents, "request.contents"
+	}
+	return ojson.Result{}, ""
 }
