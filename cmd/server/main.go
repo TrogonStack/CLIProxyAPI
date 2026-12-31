@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,7 +30,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/safemode"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/store"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tui"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -256,29 +254,7 @@ func run() (exitStatus int) {
 	var homeClient *home.Client
 	var homePluginSyncReport homeplugins.SyncReport
 	var homePluginStatusReady bool
-	var (
-		usePostgresStore                 bool
-		pgStoreDSN                       string
-		pgStoreSchema                    string
-		pgStoreLocalPath                 string
-		pgStoreInst                      *store.PostgresStore
-		useGitStore                      bool
-		gitStoreRemoteURL                string
-		gitStoreUser                     string
-		gitStorePassword                 string
-		gitStoreBranch                   string
-		gitStoreLocalPath                string
-		gitStoreInst                     *store.GitTokenStore
-		gitStoreRoot                     string
-		useObjectStore                   bool
-		objectStoreEndpoint              string
-		objectStoreAccess                string
-		objectStoreSecret                string
-		objectStoreBucket                string
-		objectStoreLocalPath             string
-		objectStoreAllowUnconditionalRaw string
-		objectStoreInst                  *store.ObjectTokenStore
-	)
+	var opened *openedBackend
 
 	wd, err := os.Getwd()
 	if err != nil {
@@ -309,62 +285,6 @@ func run() (exitStatus int) {
 		if v, ok := lookupEnv("HOME_JWT", "home_jwt"); ok {
 			homeJWT = v
 		}
-	}
-
-	if value, ok := lookupEnv("PGSTORE_DSN", "pgstore_dsn"); ok {
-		usePostgresStore = true
-		pgStoreDSN = value
-	}
-	if usePostgresStore {
-		if value, ok := lookupEnv("PGSTORE_SCHEMA", "pgstore_schema"); ok {
-			pgStoreSchema = value
-		}
-		if value, ok := lookupEnv("PGSTORE_LOCAL_PATH", "pgstore_local_path"); ok {
-			pgStoreLocalPath = value
-		}
-		if pgStoreLocalPath == "" {
-			if writableBase != "" {
-				pgStoreLocalPath = writableBase
-			} else {
-				pgStoreLocalPath = wd
-			}
-		}
-		useGitStore = false
-	}
-	if value, ok := lookupEnv("GITSTORE_GIT_URL", "gitstore_git_url"); ok {
-		useGitStore = true
-		gitStoreRemoteURL = value
-	}
-	if value, ok := lookupEnv("GITSTORE_GIT_USERNAME", "gitstore_git_username"); ok {
-		gitStoreUser = value
-	}
-	if value, ok := lookupEnv("GITSTORE_GIT_TOKEN", "gitstore_git_token"); ok {
-		gitStorePassword = value
-	}
-	if value, ok := lookupEnv("GITSTORE_LOCAL_PATH", "gitstore_local_path"); ok {
-		gitStoreLocalPath = value
-	}
-	if value, ok := lookupEnv("GITSTORE_GIT_BRANCH", "gitstore_git_branch"); ok {
-		gitStoreBranch = value
-	}
-	if value, ok := lookupEnv("OBJECTSTORE_ENDPOINT", "objectstore_endpoint"); ok {
-		useObjectStore = true
-		objectStoreEndpoint = value
-	}
-	if value, ok := lookupEnv("OBJECTSTORE_ACCESS_KEY", "objectstore_access_key"); ok {
-		objectStoreAccess = value
-	}
-	if value, ok := lookupEnv("OBJECTSTORE_SECRET_KEY", "objectstore_secret_key"); ok {
-		objectStoreSecret = value
-	}
-	if value, ok := lookupEnv("OBJECTSTORE_BUCKET", "objectstore_bucket"); ok {
-		objectStoreBucket = value
-	}
-	if value, ok := lookupEnv("OBJECTSTORE_LOCAL_PATH", "objectstore_local_path"); ok {
-		objectStoreLocalPath = value
-	}
-	if value, ok := lookupEnv("OBJECTSTORE_ALLOW_UNCONDITIONAL", "objectstore_allow_unconditional"); ok {
-		objectStoreAllowUnconditionalRaw = value
 	}
 
 	// Check for cloud deploy mode only on first execution
@@ -477,126 +397,14 @@ func run() (exitStatus int) {
 		}
 
 		// Local stores are intentionally disabled when config is loaded from home.
-		usePostgresStore = false
-		useObjectStore = false
-		useGitStore = false
-	} else if usePostgresStore {
-		if pgStoreLocalPath == "" {
-			pgStoreLocalPath = wd
-		}
-		pgStoreLocalPath = filepath.Join(pgStoreLocalPath, "pgstore")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		pgStoreInst, err = store.NewPostgresStore(ctx, store.PostgresStoreConfig{
-			DSN:            pgStoreDSN,
-			Schema:         pgStoreSchema,
-			SpoolDir:       pgStoreLocalPath,
-			OptionalConfig: isCloudDeploy,
-		})
-		cancel()
+	} else if open := selectBackend(backendEnv{lookup: lookupEnv, workDir: wd, writableBase: writableBase, optionalConfig: isCloudDeploy}); open != nil {
+		opened, err = open()
 		if err != nil {
-			log.Errorf("failed to initialize postgres token store: %v", err)
+			log.Error(err)
 			return 1
 		}
-		examplePath := filepath.Join(wd, "config.example.yaml")
-		configFilePath = pgStoreInst.ConfigPath()
-		cfg, err = pgStoreInst.BootstrapConfig(context.Background(), examplePath)
-		if err != nil {
-			log.Errorf("failed to bootstrap postgres-backed config: %v", err)
-			return 1
-		}
-		cfg.AuthDir = pgStoreInst.AuthDir()
-		log.Infof("postgres-backed token store enabled, workspace path: %s", pgStoreInst.WorkDir())
-	} else if useObjectStore {
-		if objectStoreLocalPath == "" {
-			if writableBase != "" {
-				objectStoreLocalPath = writableBase
-			} else {
-				objectStoreLocalPath = wd
-			}
-		}
-		objectStoreRoot := filepath.Join(objectStoreLocalPath, "objectstore")
-		resolvedEndpoint := strings.TrimSpace(objectStoreEndpoint)
-		useSSL := true
-		if strings.Contains(resolvedEndpoint, "://") {
-			parsed, errParse := url.Parse(resolvedEndpoint)
-			if errParse != nil {
-				log.Errorf("failed to parse object store endpoint %q: %v", objectStoreEndpoint, errParse)
-				return 1
-			}
-			switch strings.ToLower(parsed.Scheme) {
-			case "http":
-				useSSL = false
-			case "https":
-				useSSL = true
-			default:
-				log.Errorf("unsupported object store scheme %q (only http and https are allowed)", parsed.Scheme)
-				return 1
-			}
-			if parsed.Host == "" {
-				log.Errorf("object store endpoint %q is missing host information", objectStoreEndpoint)
-				return 1
-			}
-			resolvedEndpoint = parsed.Host
-			if parsed.Path != "" && parsed.Path != "/" {
-				resolvedEndpoint = strings.TrimSuffix(parsed.Host+parsed.Path, "/")
-			}
-		}
-		resolvedEndpoint = strings.TrimRight(resolvedEndpoint, "/")
-		objectStoreAllowUnconditional, errAllowUnconditional := parseObjectStoreAllowUnconditional(objectStoreAllowUnconditionalRaw)
-		if errAllowUnconditional != nil {
-			log.Errorf("invalid OBJECTSTORE_ALLOW_UNCONDITIONAL value %q: %v", objectStoreAllowUnconditionalRaw, errAllowUnconditional)
-			return 1
-		}
-		objCfg := store.ObjectStoreConfig{
-			Endpoint:           resolvedEndpoint,
-			Bucket:             objectStoreBucket,
-			AccessKey:          objectStoreAccess,
-			SecretKey:          objectStoreSecret,
-			LocalRoot:          objectStoreRoot,
-			UseSSL:             useSSL,
-			PathStyle:          true,
-			OptionalConfig:     isCloudDeploy,
-			AllowUnconditional: objectStoreAllowUnconditional,
-		}
-		if objectStoreAllowUnconditional {
-			log.Warnf("object-backed token store unconditional mode enabled (OBJECTSTORE_ALLOW_UNCONDITIONAL=true); use only for single-instance deployments with no overlapping writers during rollouts and keep OBJECTSTORE_LOCAL_PATH on persistent storage across Pod/container replacements")
-		}
-		objectStoreInst, err = store.NewObjectTokenStore(objCfg)
-		if err != nil {
-			log.Errorf("failed to initialize object token store: %v", err)
-			return 1
-		}
-		examplePath := filepath.Join(wd, "config.example.yaml")
-		configFilePath = objectStoreInst.ConfigPath()
-		cfg, err = objectStoreInst.BootstrapConfig(context.Background(), examplePath)
-		if err != nil {
-			log.Errorf("failed to bootstrap object-backed config: %v", err)
-			return 1
-		}
-		cfg.AuthDir = objectStoreInst.AuthDir()
-		log.Infof("object-backed token store enabled, bucket: %s", objectStoreBucket)
-	} else if useGitStore {
-		if gitStoreLocalPath == "" {
-			if writableBase != "" {
-				gitStoreLocalPath = writableBase
-			} else {
-				gitStoreLocalPath = wd
-			}
-		}
-		gitStoreRoot = filepath.Join(gitStoreLocalPath, "gitstore")
-		authDir := filepath.Join(gitStoreRoot, "auths")
-		gitStoreInst = store.NewGitTokenStore(gitStoreRemoteURL, gitStoreUser, gitStorePassword, gitStoreBranch)
-		gitStoreInst.SetBaseDir(authDir)
-		gitStoreInst.SetOptionalConfig(isCloudDeploy)
-		examplePath := filepath.Join(wd, "config.example.yaml")
-		cfg, err = gitStoreInst.BootstrapConfig(context.Background(), examplePath)
-		if err != nil {
-			log.Errorf("failed to bootstrap git-backed config: %v", err)
-			return 1
-		}
-		configFilePath = gitStoreInst.ConfigPath()
-		cfg.AuthDir = gitStoreInst.AuthDir()
-		log.Infof("git-backed token store enabled, repository path: %s", gitStoreRoot)
+		configFilePath = opened.configPath
+		cfg = opened.activate()
 	} else if configPath != "" {
 		configFilePath = configPath
 		cfg, err = config.LoadConfigOptional(configPath, isCloudDeploy)
@@ -669,12 +477,8 @@ func run() (exitStatus int) {
 	}
 
 	// Register the shared token store once so all components use the same persistence backend.
-	if usePostgresStore {
-		sdkAuth.RegisterTokenStore(pgStoreInst)
-	} else if useObjectStore {
-		sdkAuth.RegisterTokenStore(objectStoreInst)
-	} else if useGitStore {
-		sdkAuth.RegisterTokenStore(gitStoreInst)
+	if opened != nil {
+		sdkAuth.RegisterTokenStore(opened.tokenStore)
 	} else {
 		sdkAuth.RegisterTokenStore(sdkAuth.NewFileTokenStore())
 	}
