@@ -165,7 +165,7 @@ func EnsureBucket(ctx context.Context, js jetstream.JetStream, spec BucketSpec, 
 	if err := verifyBucket(ctx, kv, spec); err != nil {
 		return nil, err
 	}
-	return kv, nil
+	return readFromLeader(ctx, js, kv)
 }
 
 func verifyBucket(ctx context.Context, kv jetstream.KeyValue, spec BucketSpec) error {

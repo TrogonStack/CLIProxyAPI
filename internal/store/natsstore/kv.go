@@ -231,6 +231,16 @@ func (k *KV) deletedAt(ctx context.Context, id string) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if leader, ok := k.kv.(*leaderKV); ok {
+		entry, err := leader.last(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || err == nil && entry.op == jetstream.KeyValuePut {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("failed to read %s from %s: %w", id, k.bucket, err)
+		}
+		return entry.Revision(), nil
+	}
 	history, err := k.kv.History(ctx, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) || err == nil && len(history) == 0 {
 		return 0, nil

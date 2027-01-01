@@ -1,6 +1,7 @@
 package natsstore
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"reflect"
@@ -34,6 +35,8 @@ type authEntry struct {
 	// deleted is set once the credential was seen deleted, and last is the value it had.
 	deleted bool
 	last    []byte
+	// removed are the fields that were stored once and are gone from the stored value.
+	removed map[string]struct{}
 	// held is the credential an outage kept from being stored, if any.
 	held *heldAuth
 }
@@ -99,10 +102,28 @@ func (e *authEntry) hold(data []byte) {
 }
 
 func (e *authEntry) noteStored(revision uint64, value []byte) {
+	if !bytes.Equal(e.stored, value) {
+		e.noteRemoved(value)
+	}
 	e.revision, e.stored = revision, value
 	e.floor = max(e.floor, revision)
 	e.deleted, e.last, e.held = false, nil, nil
 	e.useSecrets(secretsOf(value))
+}
+
+func (e *authEntry) noteRemoved(value []byte) {
+	before, now := decodeCredential(e.stored), decodeCredential(value)
+	for key := range now {
+		delete(e.removed, key)
+	}
+	for key := range before {
+		if _, kept := now[key]; !kept {
+			if e.removed == nil {
+				e.removed = make(map[string]struct{})
+			}
+			e.removed[key] = struct{}{}
+		}
+	}
 }
 
 // useSecrets makes these the current secrets and the ones before them replaced.
@@ -120,7 +141,7 @@ func (e *authEntry) noteDeleted() {
 		e.last = latest
 		e.noteReplaced(secretsOf(latest))
 	}
-	e.revision, e.stored, e.held, e.deleted = 0, nil, nil, true
+	e.revision, e.stored, e.held, e.removed, e.deleted = 0, nil, nil, nil, true
 }
 
 func (e *authEntry) noteReplaced(old secrets) {
@@ -201,9 +222,7 @@ func credentialSecrets(metadata map[string]any) secrets {
 	return found
 }
 
-// sameSecrets reports whether two credentials do not contradict each other's secrets.
-func sameSecrets(a, b map[string]any) bool { return credentialSecrets(a).agree(credentialSecrets(b)) }
-
+// agree reports whether two credentials do not contradict each other's secrets.
 func (s secrets) agree(theirs secrets) bool {
 	for key, value := range s {
 		if other, ok := theirs[key]; ok && other != value {
@@ -236,42 +255,83 @@ func refreshedFromOther(from, auth *cliproxyauth.Auth, known []byte) bool {
 	return !authSecrets(from).agree(current) && !authSecrets(auth).agree(current)
 }
 
-// ours reports whether the stored secrets are ones this replica tried to store before,
-// so the write landed after all and was not made by somebody else.
-func (h *heldAuth) ours(stored []byte) bool {
-	current := secretsOf(stored)
-	return len(current) > 0 && slices.ContainsFunc(h.attempts, func(tried []byte) bool { return maps.Equal(secretsOf(tried), current) })
+// grants splits secrets into the ones that rotate together. The grant codex nests under
+// siwc is rotated on its own.
+func (s secrets) grants() (outer, nested secrets) {
+	outer, nested = make(secrets), make(secrets)
+	for key, value := range s {
+		if strings.HasPrefix(key, nestedGrant) {
+			nested[key] = value
+		} else {
+			outer[key] = value
+		}
+	}
+	return outer, nested
+}
+
+const nestedGrant = "siwc"
+
+// isSecretField reports whether a field belongs to a grant rather than to the settings
+// of a credential.
+func isSecretField(key string) bool {
+	return isCredentialKey(key) || cliproxyauth.IsAuthTokenPayloadKey(key)
+}
+
+// grantChange tells who replaced one grant since the held credential was made.
+type grantChange struct{ here, there, conflict bool }
+
+func (h *heldAuth) grantChange(stored secrets, grant func(secrets) secrets) grantChange {
+	before, mine, theirs := grant(secretsOf(h.base)), grant(secretsOf(h.data)), grant(stored)
+	// A grant this replica tried to store before landed after all and is not somebody else's.
+	ours := len(theirs) > 0 && slices.ContainsFunc(h.attempts, func(tried []byte) bool {
+		return maps.Equal(grant(secretsOf(tried)), theirs)
+	})
+	removed := len(before) > 0 && len(theirs) == 0
+	change := grantChange{here: !before.agree(mine), there: removed || !ours && !before.agree(theirs)}
+	change.conflict = change.here && change.there && !mine.agree(theirs)
+	return change
 }
 
 // merge applies what this replica changed, from the base to the held value, to the one
 // stored in the meantime. It reports false when the stored value has to stay as it is,
-// because the secrets were changed on both sides and only one of them can win. A grant
-// stored by another replica is known to work, so it wins, unless it merely continues the
-// account that was replaced here with a different one.
+// because all this replica has to add was replaced there too. A grant stored by another
+// replica is known to work, so it wins, unless it merely continues the account that was
+// replaced here with a different one.
 func (h *heldAuth) merge(stored []byte) ([]byte, bool) {
 	before, mine, theirs := decodeCredential(h.base), decodeCredential(h.data), decodeCredential(stored)
-	ours := h.ours(stored)
-	if mine == nil || theirs == nil || before == nil && !ours {
+	if mine == nil || theirs == nil {
 		return nil, false
 	}
-	theyReplaced := !ours && !sameSecrets(before, theirs)
-	if theyReplaced && !sameSecrets(mine, theirs) {
-		replacedHere := !sameSecrets(before, mine)
-		if replacedHere && !sameIdentity(before, mine) && sameIdentity(before, theirs) {
-			return h.data, true
-		}
-		if replacedHere || !sameIdentity(mine, theirs) {
-			return nil, false
-		}
+	current := secretsOf(stored)
+	outer := h.grantChange(current, func(s secrets) secrets { outer, _ := s.grants(); return outer })
+	nested := h.grantChange(current, func(s secrets) secrets { _, nested := s.grants(); return nested })
+	triedBefore := func(tried []byte) bool { return len(current) > 0 && maps.Equal(secretsOf(tried), current) }
+	if before == nil && !slices.ContainsFunc(h.attempts, triedBefore) {
+		return nil, false
 	}
-	isSecret := func(key string) bool { return isCredentialKey(key) || cliproxyauth.IsAuthTokenPayloadKey(key) }
+	if (outer.conflict || nested.conflict) && !sameIdentity(before, mine) && sameIdentity(before, theirs) {
+		return h.data, true
+	}
+	if (outer.there || nested.there) && !sameIdentity(mine, theirs) {
+		return nil, false
+	}
+	if outer.conflict && !(nested.here && !nested.there) || nested.conflict && !(outer.here && !outer.there) {
+		return nil, false
+	}
+	// The stored grant stays where somebody else replaced it.
+	stays := func(key string) bool {
+		if key == nestedGrant {
+			return nested.there
+		}
+		return outer.there && isSecretField(key)
+	}
 	for key, value := range mine {
-		if !reflect.DeepEqual(before[key], value) && !(theyReplaced && isSecret(key)) {
+		if !reflect.DeepEqual(before[key], value) && !stays(key) {
 			theirs[key] = value
 		}
 	}
 	for key := range before {
-		if _, kept := mine[key]; !kept && !(theyReplaced && isSecret(key)) {
+		if _, kept := mine[key]; !kept && !stays(key) {
 			delete(theirs, key)
 		}
 	}

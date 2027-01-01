@@ -202,7 +202,7 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 				}
 				storage = nil
 			}
-			keepUntouchedFields(cliproxyauth.RefreshedFrom(ctx), auth, known)
+			keepUntouchedFields(cliproxyauth.RefreshedFrom(ctx), auth, known, e.removed)
 		}
 		if data, err = s.render(ctx, path, auth); err != nil {
 			return "", err
@@ -313,13 +313,12 @@ func adoptTokens(auth *cliproxyauth.Auth, stored []byte) error {
 	if err := json.Unmarshal(stored, &current); err != nil {
 		return fmt.Errorf("nats store: decode stored credential: %w", err)
 	}
-	isToken := func(key string) bool { return isCredentialKey(key) || cliproxyauth.IsAuthTokenPayloadKey(key) }
 	merged := make(map[string]any, len(current)+len(auth.Metadata))
 	for key, value := range current {
 		merged[key] = value
 	}
 	for key, value := range auth.Metadata {
-		if !isToken(key) {
+		if !isSecretField(key) {
 			merged[key] = value
 		}
 	}
@@ -331,8 +330,9 @@ func adoptTokens(auth *cliproxyauth.Auth, stored []byte) error {
 
 // keepUntouchedFields takes the fields a refresh did not change from the stored
 // credential. A refresh runs for seconds on the copy it started from, and somebody may
-// have disabled or edited the credential in the meantime.
-func keepUntouchedFields(from, auth *cliproxyauth.Auth, known []byte) {
+// have disabled or edited the credential in the meantime. A field missing there is only
+// dropped when somebody removed it, since a replica can hold some it never stored.
+func keepUntouchedFields(from, auth *cliproxyauth.Auth, known []byte, removed map[string]struct{}) {
 	stored := decodeCredential(known)
 	if from == nil || stored == nil || auth.Metadata == nil {
 		return
@@ -340,12 +340,19 @@ func keepUntouchedFields(from, auth *cliproxyauth.Auth, known []byte) {
 	if from.Disabled == auth.Disabled {
 		adoptDisabled(auth, stored)
 	}
+	// Stored under its former name, a field is still there.
+	cliproxyauth.NormalizeCredentialMetadata(stored)
+	untouched := func(key string) bool {
+		return key != "disabled" && !isSecretField(key) && jsonOf(from.Metadata[key]) == jsonOf(auth.Metadata[key])
+	}
 	for key, value := range stored {
-		if key == "disabled" || isCredentialKey(key) || cliproxyauth.IsAuthTokenPayloadKey(key) {
-			continue
-		}
-		if before, mine := jsonOf(from.Metadata[key]), jsonOf(auth.Metadata[key]); before == mine && mine != jsonOf(value) {
+		if untouched(key) && jsonOf(auth.Metadata[key]) != jsonOf(value) {
 			auth.Metadata[key] = value
+		}
+	}
+	for key := range removed {
+		if _, kept := stored[cliproxyauth.CanonicalCredentialMetadataKey(key)]; !kept && untouched(key) {
+			delete(auth.Metadata, key)
 		}
 	}
 }

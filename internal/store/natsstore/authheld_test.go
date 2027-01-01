@@ -656,3 +656,74 @@ func TestNothingIsSentAfterItWasGivenUp(t *testing.T) {
 		t.Fatalf("write across a short interruption: %v", err)
 	}
 }
+
+// Codex rotates the grant nested under siwc on its own, so two replicas can each hold
+// the only copy of one of the two.
+func TestHeldRotationKeepsAnotherGrantRotatedElsewhere(t *testing.T) {
+	codexAuth := func(id, outer, nested string) *cliproxyauth.Auth {
+		auth := tokens(id, outer, "email", "a@example.com")
+		auth.Metadata["siwc"] = map[string]any{"access_token": "sa-" + nested, "refresh_token": "sr-" + nested}
+		return auth
+	}
+	for name, tc := range map[string]struct{ mine, theirs, want [2]string }{
+		"outer here, nested there": {[2]string{"2", "1"}, [2]string{"1", "2"}, [2]string{"2", "2"}},
+		"nested here, outer there": {[2]string{"1", "2"}, [2]string{"2", "1"}, [2]string{"2", "2"}},
+		"both here, outer there":   {[2]string{"2", "2"}, [2]string{"3", "1"}, [2]string{"3", "2"}},
+		"same grant on both":       {[2]string{"2", "1"}, [2]string{"3", "1"}, [2]string{"3", "1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 1)
+			ctx := testContext(t)
+			const id = "partitions.json"
+			mustSave(t, stores[0], codexAuth(id, "1", "1"), false)
+			store, _ := unreachable(t, kv, 1)
+			if _, err := store.Save(ctx, codexAuth(id, tc.mine[0], tc.mine[1])); err == nil {
+				t.Fatal("the failed save was not reported")
+			}
+			mustSave(t, stores[0], codexAuth(id, tc.theirs[0], tc.theirs[1]), false)
+			if !store.storeAllHeld(ctx) {
+				t.Fatal("the credential is still held back")
+			}
+			got := storedMetadata(t, kv, id)
+			siwc, _ := got["siwc"].(map[string]any)
+			if got["refresh_token"] != "rt-"+tc.want[0] || siwc["refresh_token"] != "sr-"+tc.want[1] {
+				t.Fatalf("stored = %v, want grants %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefreshDoesNotRestoreARemovedField(t *testing.T) {
+	for name, caughtUp := range map[string]bool{"conflict": false, "change already applied": true} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 2)
+			a, b := stores[0], stores[1]
+			ctx := testContext(t)
+			const id = "removed.json"
+			mustSave(t, a, tokens(id, "1", "proxy_url", "http://old.example"), false)
+			if _, err := b.Snapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+			mustSave(t, b, tokens(id, "1"), false)
+			if caughtUp {
+				entry, err := kv.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.applyChange(Change{Entry: entry}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The plan was never stored, so its absence there does not mean it was removed.
+			from := tokens(id, "1", "proxy_url", "http://old.example", "plan", "pro")
+			result := tokens(id, "2", "proxy_url", "http://old.example", "plan", "pro")
+			if _, err := a.Save(refreshed(ctx, from), result); err != nil {
+				t.Fatal(err)
+			}
+			got := storedMetadata(t, kv, id)
+			if _, restored := got["proxy_url"]; restored || got["refresh_token"] != "rt-2" || got["plan"] != "pro" {
+				t.Fatalf("stored = %v, want the new tokens without the removed field", got)
+			}
+		})
+	}
+}
