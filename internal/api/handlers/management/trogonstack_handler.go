@@ -77,7 +77,7 @@ func (h *Handler) persistUploadedAuth(ctx context.Context, path string) error {
 		return nil
 	}
 	if err := persister.PersistAuthFiles(ctx, "upload", path); err != nil {
-		return fmt.Errorf("the credential was not stored for the other replicas: %w", err)
+		return fmt.Errorf("the credential is not stored for the other replicas yet: %w", err)
 	}
 	return nil
 }

@@ -244,8 +244,8 @@ func TestApplyChangeOrdersByRevision(t *testing.T) {
 	if !fileMissing(path) {
 		t.Fatal("a put older than the delete brought the file back")
 	}
-	if store.revisions["a.json"] != 0 {
-		t.Fatalf("revision kept after delete: %d", store.revisions["a.json"])
+	if store.entry("a.json").revision != 0 {
+		t.Fatalf("revision kept after delete: %d", store.entry("a.json").revision)
 	}
 }
 
@@ -263,8 +263,8 @@ func TestApplyChangeLeavesOwnWritesAndIdenticalFilesAlone(t *testing.T) {
 	if got := readFile(t, path); got != "local edit" {
 		t.Fatalf("own write rewrote the spool: %q", got)
 	}
-	if store.revisions["a.json"] != 2 {
-		t.Fatalf("revision = %d, want it advanced so the next save checks against it", store.revisions["a.json"])
+	if store.entry("a.json").revision != 2 {
+		t.Fatalf("revision = %d, want it advanced so the next save checks against it", store.entry("a.json").revision)
 	}
 
 	// A remote value equal to the file produces no write, so no file event.

@@ -125,7 +125,7 @@ func (s *Store) StartSync(ctx context.Context) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		s.auth.retryUnsaved(ctx)
+		s.auth.retryHeld(ctx)
 	}()
 	go func() {
 		defer wg.Done()
@@ -159,7 +159,7 @@ func (s *Store) Close() error {
 	}
 	s.journal.flush(closeFlushTimeout)
 	s.stopSync()
-	s.auth.flushUnsaved(closeFlushTimeout)
+	s.auth.flushHeld(closeFlushTimeout)
 	if s.nc != nil {
 		s.nc.Close()
 	}
@@ -403,8 +403,10 @@ func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 }
 
 // PersistAuthFiles stores the given spool credential files in the bucket, and
-// removes the credentials whose files are gone or empty.
+// removes the credentials whose files are gone or empty. One that cannot be stored does
+// not keep the others from being stored.
 func (s *Store) PersistAuthFiles(ctx context.Context, _ string, paths ...string) error {
+	var failed []error
 	for _, raw := range paths {
 		path := strings.TrimSpace(raw)
 		if path == "" {
@@ -417,17 +419,18 @@ func (s *Store) PersistAuthFiles(ctx context.Context, _ string, paths ...string)
 		}
 		data, err := os.ReadFile(filepath.Join(s.auth.AuthDir(), filepath.FromSlash(id)))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("nats store: read auth file: %w", err)
+			failed = append(failed, fmt.Errorf("nats store: read auth file: %w", err))
+			continue
 		}
 		if err != nil || len(data) == 0 {
 			if err := s.auth.DeleteObserved(ctx, id); err != nil {
-				return err
+				failed = append(failed, err)
 			}
 			continue
 		}
 		if err := s.auth.PutFile(ctx, id, data); err != nil {
-			return err
+			failed = append(failed, err)
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }

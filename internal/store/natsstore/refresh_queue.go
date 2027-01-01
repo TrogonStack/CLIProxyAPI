@@ -307,6 +307,8 @@ func (q *RefreshQueue) Consume(ctx context.Context, handle RefreshHandler) error
 	}
 	<-ctx.Done()
 	consumeCtx.Stop()
+	// A last delivery may still start a handler until the consumer is closed.
+	<-consumeCtx.Closed()
 	running.Wait()
 	return nil
 }

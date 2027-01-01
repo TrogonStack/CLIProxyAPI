@@ -1,0 +1,341 @@
+package natsstore
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/store/natsstore/natstest"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+func mustSave(t *testing.T, store *AuthStore, auth *cliproxyauth.Auth, replacement bool) {
+	t.Helper()
+	ctx := testContext(t)
+	if replacement {
+		ctx = cliproxyauth.WithCredentialReplacement(ctx)
+	}
+	if _, err := store.Save(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHeldSignInSurvivesARefreshOfTheOldTokens(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "signin.json"
+	mustSave(t, stores[0], tokens(id, "1"), false)
+	store, _ := unreachable(t, kv, 2)
+	if _, err := store.Save(cliproxyauth.WithCredentialReplacement(ctx), tokens(id, "signin")); err == nil {
+		t.Fatal("the failed save was not reported")
+	}
+	// A refresh of the old tokens was running and ends while the sign-in is held.
+	result := tokens(id, "2")
+	_, _ = store.Save(refreshed(ctx, tokens(id, "1")), result)
+	if got := result.Metadata["refresh_token"]; got != "rt-signin" {
+		t.Fatalf("the replica goes on with %v, want the sign-in", got)
+	}
+	if !store.storeAllHeld(ctx) {
+		t.Fatal("the sign-in is still held back")
+	}
+	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-signin" {
+		t.Fatalf("stored grant = %v, want the sign-in", got)
+	}
+}
+
+// A codex refresh does not say which tokens it started from.
+func TestHeldRefreshSurvivesAnUnrelatedWrite(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "unrelated.json"
+	mustSave(t, stores[0], tokens(id, "1"), false)
+	store, _ := unreachable(t, kv, 1)
+	if _, err := store.Save(ctx, tokens(id, "2")); err == nil {
+		t.Fatal("the failed save was not reported")
+	}
+	mustSave(t, stores[0], tokens(id, "1", "note", "other"), false)
+	if !store.storeAllHeld(ctx) {
+		t.Fatal("the credential is still held back")
+	}
+	if got := storedMetadata(t, kv, id); got["refresh_token"] != "rt-2" || got["note"] != "other" {
+		t.Fatalf("stored = %v, want the rotated tokens and the note", got)
+	}
+}
+
+func TestHeldChangeKeepsNestedGrantsRotatedElsewhere(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "nested.json"
+	nested := func(generation string) *cliproxyauth.Auth {
+		auth := tokens(id, "1", "email", "a@example.com")
+		auth.Metadata["siwc"] = map[string]any{"access_token": "sa-" + generation, "refresh_token": "sr-" + generation}
+		return auth
+	}
+	mustSave(t, stores[0], nested("1"), false)
+	store, _ := unreachable(t, kv, 1)
+	disabled := nested("1")
+	disabled.Disabled = true
+	if _, err := store.Save(ctx, disabled); err == nil {
+		t.Fatal("the failed save was not reported")
+	}
+	mustSave(t, stores[0], nested("2"), false)
+	if !store.storeAllHeld(ctx) {
+		t.Fatal("the credential is still held back")
+	}
+	got := storedMetadata(t, kv, id)
+	if siwc, _ := got["siwc"].(map[string]any); siwc["refresh_token"] != "sr-2" {
+		t.Fatalf("nested grant = %v, want the rotated one", got["siwc"])
+	}
+	if got["disabled"] != true {
+		t.Fatal("disabling the credential during the outage was lost")
+	}
+}
+
+func TestPutFileAcceptsNewCredentialsUnderADeletedName(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "again.json"
+	mustSave(t, stores[0], tokens(id, "1"), false)
+	if err := stores[0].Delete(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := stores[0].PutFile(ctx, id, []byte(`{"type":"test","disabled":false,"access_token":"at-1","refresh_token":"rt-1"}`)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("writing back the deleted credential = %v, want a conflict", err)
+	}
+	if err := stores[0].PutFile(ctx, id, []byte(`{"type":"test","access_token":"at-new","refresh_token":"rt-new"}`)); err != nil {
+		t.Fatalf("a new credential was refused: %v", err)
+	}
+	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-new" {
+		t.Fatalf("stored grant = %v", got)
+	}
+}
+
+func TestHeldUploadGivesWayToALaterOne(t *testing.T) {
+	ctx := testContext(t)
+	for name, deleted := range map[string]bool{"uploaded": false, "deleted": true} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 1)
+			const id = "upload.json"
+			mustSave(t, stores[0], tokens(id, "1"), false)
+			store, _ := unreachable(t, kv, 1)
+			if _, err := store.Save(cliproxyauth.WithCredentialReplacement(ctx), tokens(id, "early")); err == nil {
+				t.Fatal("the failed save was not reported")
+			}
+			if deleted {
+				if err := stores[0].Delete(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mustSave(t, stores[0], tokens(id, "late"), true)
+			}
+			if !store.storeAllHeld(ctx) {
+				t.Fatal("the upload is still held back")
+			}
+			if deleted {
+				if _, err := kv.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("the deleted credential came back: %v", err)
+				}
+				return
+			}
+			if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-late" {
+				t.Fatalf("stored grant = %v, want the later upload", got)
+			}
+		})
+	}
+}
+
+func TestDroppedRefreshTakesTheUploadedAccountAsAWhole(t *testing.T) {
+	stores, kv := newAuthStores(t, 2)
+	ctx := testContext(t)
+	const id = "account.json"
+	mustSave(t, stores[0], tokens(id, "1", "email", "old@example.com", "project_id", "old"), false)
+	if _, err := stores[1].Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustSave(t, stores[0], tokens(id, "upload", "email", "new@example.com"), true)
+	result := tokens(id, "2", "email", "old@example.com", "project_id", "old")
+	if _, err := stores[1].Save(refreshed(ctx, tokens(id, "1")), result); err != nil {
+		t.Fatal(err)
+	}
+	for where, got := range map[string]map[string]any{"stored": storedMetadata(t, kv, id), "in memory": result.Metadata} {
+		if got["refresh_token"] != "rt-upload" || got["email"] != "new@example.com" || got["project_id"] != nil {
+			t.Fatalf("%s = %v, want the uploaded account alone", where, got)
+		}
+	}
+}
+
+func TestBusyCredentialDoesNotHoldUpTheOthers(t *testing.T) {
+	stores, kv := newAuthStores(t, 2)
+	a, b := stores[0], stores[1]
+	mustSave(t, a, tokens("busy.json", "1"), false)
+	entry, err := kv.Get(testContext(t), "busy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := b.entry("busy.json")
+	busy.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		b.applyEvent(Event{Change: &Change{Entry: entry}})
+		_, err := b.Save(testContext(t), tokens("other.json", "1"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("one busy credential holds up everything")
+	}
+	busy.mu.Unlock()
+	waitFor(t, "the held up change", func() bool { return !fileMissing(filepath.Join(b.AuthDir(), "busy.json")) })
+}
+
+func TestFileEditedDuringAnOutageIsStored(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "edited.json"
+	mustSave(t, stores[0], tokens(id, "1"), false)
+	store, _ := unreachable(t, kv, 2)
+	if _, err := store.Save(refreshed(ctx, tokens(id, "1")), tokens(id, "2")); err == nil {
+		t.Fatal("the failed save was not reported")
+	}
+	edit := []byte(`{"type":"test","access_token":"at-hand","refresh_token":"rt-hand"}`)
+	path := filepath.Join(store.AuthDir(), id)
+	if err := os.WriteFile(path, edit, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutFile(ctx, id, edit); err == nil {
+		t.Fatal("the failed write was not reported")
+	}
+	if !store.storeAllHeld(ctx) {
+		t.Fatal("the edit is still held back")
+	}
+	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-hand" {
+		t.Fatalf("stored grant = %v, want the edit", got)
+	}
+	if got := readFile(t, path); got != string(edit) {
+		t.Fatalf("file = %s, want the edit", got)
+	}
+}
+
+func TestConfigEditThatLandedUnnoticedIsAdopted(t *testing.T) {
+	f := newStoreFixture(t)
+	ctx := testContext(t)
+	store := f.open()
+	if err := store.Bootstrap(ctx, f.example); err != nil {
+		t.Fatal(err)
+	}
+	flaky := &flakyKeyValue{KeyValue: store.config.kv.kv, land: true}
+	flaky.failures.Store(1)
+	store.config.kv.kv = flaky
+	if err := store.EditConfig(ctx, func() error {
+		return os.WriteFile(store.ConfigPath(), []byte(configText(t, 9000)), 0o600)
+	}); err == nil {
+		t.Fatal("the lost confirmation was not reported")
+	}
+	store.StartSync(ctx)
+	waitFor(t, "the stored config to reach the file", func() bool { return fileEquals(store.ConfigPath(), configText(t, 9000)) })
+}
+
+// Following receipts can lead to a grant another replica is exchanging at this moment.
+func TestReadingAGrantInExchangeWaitsForItsReceipt(t *testing.T) {
+	_, _, journals := openRefreshJournals(t, 2)
+	a, b := journals[0], journals[1]
+	b.pendingGrace = time.Minute
+	ctx := testContext(t)
+	key := grantKey("c")
+	if claimed, err := a.RefreshClaim(ctx, key); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	completed := make(chan error, 1)
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		completed <- a.RefreshComplete(ctx, key, []byte(`{"value":{}}`))
+	}()
+	if receipt, err := b.RefreshRead(ctx, key); err != nil || string(receipt) != `{"value":{}}` {
+		t.Fatalf("receipt during the exchange = %q, %v; want it to be awaited", receipt, err)
+	}
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+
+	key = grantKey("d")
+	if claimed, err := a.RefreshClaim(ctx, key); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	b.inProgressWait = 0
+	if _, err := b.RefreshRead(ctx, key); !codex.IsRefreshPreSendError(err) {
+		t.Fatalf("read of a slow exchange = %v, want a retryable failure", err)
+	}
+	b.pendingGrace = 0
+	if receipt, err := b.RefreshRead(ctx, key); err != nil || string(receipt) != codex.PendingRefreshReceipt {
+		t.Fatalf("read of an abandoned exchange = %q, %v", receipt, err)
+	}
+}
+
+func TestOneRefusedFileDoesNotKeepTheOthersFromBeingStored(t *testing.T) {
+	f := newStoreFixture(t)
+	ctx := testContext(t)
+	store := f.open()
+	if err := store.Bootstrap(ctx, f.example); err != nil {
+		t.Fatal(err)
+	}
+	mustSave(t, store.auth, tokens("stale.json", "1"), false)
+	mustSave(t, store.auth, tokens("stale.json", "2"), false)
+	stale, fresh := filepath.Join(store.AuthDir(), "stale.json"), filepath.Join(store.AuthDir(), "fresh.json")
+	if err := os.WriteFile(stale, []byte(`{"type":"test","access_token":"at-1","refresh_token":"rt-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fresh, []byte(`{"type":"test","access_token":"at-9"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PersistAuthFiles(ctx, "", stale, fresh); !errors.Is(err, ErrConflict) {
+		t.Fatalf("persist = %v, want the stale file to be reported", err)
+	}
+	if _, err := store.auth.kv.Get(ctx, "fresh.json"); err != nil {
+		t.Fatalf("the other file was not stored: %v", err)
+	}
+}
+
+func TestFailedDeleteKeepsTheCredential(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "kept.json"
+	mustSave(t, stores[0], tokens(id, "1"), false)
+	store, _ := unreachable(t, kv, 1)
+	// The management API removes the file before it tells the store.
+	path := filepath.Join(store.AuthDir(), id)
+	if err := store.Delete(ctx, id); err == nil {
+		t.Fatal("the failed delete was not reported")
+	}
+	if fileMissing(path) {
+		t.Fatal("the credential is gone on this replica only")
+	}
+	// The watcher reports the file it saw missing before it was put back.
+	if err := store.DeleteObserved(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-1" {
+		t.Fatalf("stored grant = %v", got)
+	}
+	if err := store.Delete(ctx, id); err != nil || !fileMissing(path) {
+		t.Fatalf("delete after the outage = %v", err)
+	}
+}
+
+// Names that cannot be resolved and servers that do not answer must not hold up callers.
+func TestReconnectingDoesNotHoldUpCallers(t *testing.T) {
+	srv := natstest.Start(t)
+	nc, err := connect(t, map[string]string{EnvURL: srv.URL}, 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nc.Opts.Timeout > dialTimeout || !nc.Opts.SkipHostLookup {
+		t.Fatalf("an attempt may take %v, lookups unbounded %v", nc.Opts.Timeout, !nc.Opts.SkipHostLookup)
+	}
+}

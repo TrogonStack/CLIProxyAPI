@@ -245,6 +245,13 @@ func (f *flakyKeyValue) Update(ctx context.Context, key string, value []byte, re
 	return 0, context.DeadlineExceeded
 }
 
+func (f *flakyKeyValue) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	if f.failures.Add(-1) < 0 {
+		return f.KeyValue.Delete(ctx, key, opts...)
+	}
+	return context.DeadlineExceeded
+}
+
 func TestRefreshJournalOutageLeavesTheGrantUsable(t *testing.T) {
 	for name, land := range map[string]bool{"write lost": false, "confirmation lost": true} {
 		t.Run(name, func(t *testing.T) {

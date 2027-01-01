@@ -22,6 +22,9 @@ type ConfigStore struct {
 	// floor is the highest revision seen from any source. A watched change at
 	// or below it is stale or an echo of this store's own write.
 	floor uint64
+	// unconfirmed is set after a write whose result was lost. If it did land, its
+	// echo is the only notice, and the spool no longer holds it.
+	unconfirmed bool
 }
 
 // NewConfigStore creates a store over the config bucket.
@@ -39,6 +42,7 @@ func (s *ConfigStore) Read(ctx context.Context) ([]byte, uint64, error) {
 		}
 		return nil, 0, err
 	}
+	s.unconfirmed = false
 	s.revision = entry.Revision
 	s.noteRevision(entry.Revision)
 	return entry.Value, entry.Revision, nil
@@ -69,8 +73,12 @@ func (s *ConfigStore) Write(ctx context.Context, data []byte) (uint64, error) {
 		rev, err = s.kv.Update(ctx, configID, data, s.revision)
 	}
 	if err != nil {
+		if !errors.Is(err, ErrConflict) {
+			s.unconfirmed = true
+		}
 		return 0, err
 	}
+	s.unconfirmed = false
 	s.revision = rev
 	s.noteRevision(rev)
 	return rev, nil
@@ -101,9 +109,10 @@ func (s *ConfigStore) observe(change Change) ([]byte, bool) {
 		return nil, false
 	}
 	s.revision = change.Revision
-	if change.Origin != "" && change.Origin == s.kv.Origin() {
+	if change.Origin != "" && change.Origin == s.kv.Origin() && !s.unconfirmed {
 		return nil, false
 	}
+	s.unconfirmed = false
 	return change.Value, true
 }
 

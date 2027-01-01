@@ -270,9 +270,8 @@ func (j *RefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, er
 	if !errors.Is(err, ErrConflict) {
 		return false, j.notClaimed(key, claim, err)
 	}
-	waitUntil := time.Now().Add(j.inProgressWait)
 	for {
-		entry, err := j.kv.Get(ctx, key)
+		entry, err := j.awaitOutcome(ctx, key)
 		if errors.Is(err, ErrNotFound) {
 			return false, nil
 		}
@@ -280,17 +279,7 @@ func (j *RefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, er
 			return false, &codex.RefreshPreSendError{Stage: "claim", Cause: err}
 		}
 		if !bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) && !j.isUnconfirmed(key, entry.Value) {
-			if !isPendingClaim(entry.Value) || time.Since(entry.Modified) >= j.pendingGrace {
-				return false, nil
-			}
-			if time.Now().Before(waitUntil) {
-				select {
-				case <-ctx.Done():
-				case <-time.After(refreshInProgressCheck):
-					continue
-				}
-			}
-			return false, &codex.RefreshPreSendError{Stage: "claim", Cause: errRefreshInProgress}
+			return false, nil
 		}
 		_, err = j.kv.Update(ctx, key, claim, entry.Revision)
 		if err == nil {
@@ -305,13 +294,36 @@ func (j *RefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, er
 	}
 }
 
-// RefreshRead returns the receipt, the pending marker for a claim without one,
-// or nil when the grant was never claimed or its claim was released.
+// awaitOutcome reads the entry of a grant. While another replica is exchanging it, the
+// call waits for the outcome, and fails with errRefreshInProgress when that takes too
+// long. A claim older than the grace period is returned as it is: its outcome is lost.
+func (j *RefreshJournal) awaitOutcome(ctx context.Context, key string) (Entry, error) {
+	waitUntil := time.Now().Add(j.inProgressWait)
+	for {
+		entry, err := j.kv.Get(ctx, key)
+		if err != nil || !isPendingClaim(entry.Value) || j.isUnconfirmed(key, entry.Value) || time.Since(entry.Modified) >= j.pendingGrace {
+			return entry, err
+		}
+		if !time.Now().Before(waitUntil) {
+			return Entry{}, errRefreshInProgress
+		}
+		select {
+		case <-ctx.Done():
+			return Entry{}, errRefreshInProgress
+		case <-time.After(refreshInProgressCheck):
+		}
+	}
+}
+
+// RefreshRead returns the receipt, the pending marker for a claim whose outcome was
+// lost, or nil when the grant was never claimed or its claim was released. A caller
+// following receipts can arrive at a grant that is being exchanged right now, which it
+// must not take for a lost one, so that exchange is waited for.
 func (j *RefreshJournal) RefreshRead(ctx context.Context, key string) ([]byte, error) {
 	if err := validRefreshKey(key); err != nil {
 		return nil, err
 	}
-	entry, err := j.kv.Get(ctx, key)
+	entry, err := j.awaitOutcome(ctx, key)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}

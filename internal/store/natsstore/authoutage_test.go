@@ -165,10 +165,10 @@ func TestAuthStoreKeepsCredentialsAnOutageHeldBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	flaky.failures.Store(1)
-	if store.storeUnsaved(ctx) {
+	if store.storeAllHeld(ctx) {
 		t.Fatal("the credential counts as stored while the bucket is unreachable")
 	}
-	if !store.storeUnsaved(ctx) {
+	if !store.storeAllHeld(ctx) {
 		t.Fatal("the credential is still held back")
 	}
 	if got := storedMetadata(t, kv, id); got["refresh_token"] != "rt-2" || got["note"] != "second" {
@@ -193,7 +193,7 @@ func TestAuthStoreRefreshesAgainBeforeTheFirstResultIsStored(t *testing.T) {
 	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-3" {
 		t.Fatalf("stored grant = %v, want the latest", got)
 	}
-	if !store.storeUnsaved(ctx) || storedMetadata(t, kv, id)["refresh_token"] != "rt-3" {
+	if !store.storeAllHeld(ctx) || storedMetadata(t, kv, id)["refresh_token"] != "rt-3" {
 		t.Fatal("the held back credential replaced a newer one")
 	}
 }
@@ -223,7 +223,7 @@ func TestAuthStoreHeldBackTokensGiveWayToAnUploadAndADeletion(t *testing.T) {
 			if err := tc.meanwhile(stores[0], id); err != nil {
 				t.Fatal(err)
 			}
-			if !store.storeUnsaved(ctx) {
+			if !store.storeAllHeld(ctx) {
 				t.Fatal("the credential is still held back")
 			}
 			if tc.want == nil {
