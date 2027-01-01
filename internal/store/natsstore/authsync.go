@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -20,8 +21,54 @@ func (s *AuthStore) applyEvent(ev Event) {
 	if ev.Change == nil {
 		return
 	}
-	if err := s.applyChange(*ev.Change); err != nil {
-		log.WithError(err).Warnf("nats store: failed to apply auth %s to the spool", ev.Change.ID)
+	change := *ev.Change
+	s.whenFree(change.ID, func() {
+		if err := s.applyChange(change); err != nil {
+			log.WithError(err).Warnf("nats store: failed to apply auth %s to the spool", change.ID)
+		}
+	})
+}
+
+// changeQueue keeps the order of the changes to one credential while it is busy. A
+// deletion ends what came before it, so it must not trade places with a recreation.
+type changeQueue struct {
+	mu      sync.Mutex
+	waiting []func()
+	running bool
+}
+
+// whenFree runs do at once, or in the background while the credential is busy, so one
+// slow save does not hold up the changes to all others.
+func (s *AuthStore) whenFree(id string, do func()) {
+	e := s.entry(id)
+	q := &e.changes
+	q.mu.Lock()
+	if !q.running && e.mu.TryLock() {
+		e.mu.Unlock()
+		q.mu.Unlock()
+		do()
+		return
+	}
+	defer q.mu.Unlock()
+	q.waiting = append(q.waiting, do)
+	if !q.running {
+		q.running = true
+		go q.run()
+	}
+}
+
+func (q *changeQueue) run() {
+	for {
+		q.mu.Lock()
+		if len(q.waiting) == 0 {
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
+		do := q.waiting[0]
+		q.waiting = q.waiting[1:]
+		q.mu.Unlock()
+		do()
 	}
 }
 
@@ -33,15 +80,17 @@ func (s *AuthStore) applyChange(change Change) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if change.Revision <= s.floor[change.ID] {
+	e := s.entry(change.ID)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// Storing a held credential takes what others stored in the meantime into account.
+	// A deletion ends it.
+	if change.Revision <= e.floor || e.held != nil && !change.Deleted {
 		return nil
 	}
 	if change.Deleted {
-		s.noteRevision(change.ID, change.Revision)
-		delete(s.revisions, change.ID)
-		s.deleted[change.ID] = struct{}{}
+		e.floor = change.Revision
+		e.noteDeleted()
 		return removeSpoolFile(path)
 	}
 	// The spool already holds what this replica wrote, and may hold a newer
@@ -52,9 +101,7 @@ func (s *AuthStore) applyChange(change Change) error {
 			return err
 		}
 	}
-	s.noteRevision(change.ID, change.Revision)
-	s.revisions[change.ID] = change.Revision
-	s.noteStored(change.ID, change.Value)
+	e.noteStored(change.Revision, change.Value)
 	return nil
 }
 
@@ -63,22 +110,27 @@ func (s *AuthStore) applyChange(change Change) error {
 // the replay is compared with what this store last saw. A credential written
 // after the replay was taken is newer than every replayed revision and stays.
 func (s *AuthStore) prune(initial map[string]struct{}, initialMax uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for id, rev := range s.revisions {
-		if _, ok := initial[id]; ok || rev > initialMax {
-			continue
+	for _, id := range s.knownIDs() {
+		if _, ok := initial[id]; !ok {
+			s.whenFree(id, func() { s.pruneOne(id, initialMax) })
 		}
-		path, err := s.absoluteAuthPath(id)
-		if err != nil {
-			continue
+	}
+}
+
+func (s *AuthStore) pruneOne(id string, initialMax uint64) {
+	path, err := s.absoluteAuthPath(id)
+	if err != nil {
+		return
+	}
+	s.withEntry(id, func(e *authEntry) {
+		if e.revision == 0 || e.revision > initialMax || e.held != nil {
+			return
 		}
-		delete(s.revisions, id)
-		s.deleted[id] = struct{}{}
+		e.noteDeleted()
 		if err := removeSpoolFile(path); err != nil {
 			log.WithError(err).Warnf("nats store: failed to remove auth %s from the spool", id)
 		}
-	}
+	})
 }
 
 // writeSpoolFile replaces a spool file unless it already holds the bytes, so a

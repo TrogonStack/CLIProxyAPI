@@ -24,6 +24,12 @@ type configEditor interface {
 // has replaced since it was loaded.
 var errConfigSynced = fmt.Errorf("the config changed since it was loaded: %w", coreauth.ErrStoreConflict)
 
+// storeIsShared reports whether the token store is shared between replicas.
+func (h *Handler) storeIsShared() bool {
+	_, shared := h.tokenStore.(configEditor)
+	return shared
+}
+
 // editConfigFile runs write, which changes the config file, and in a shared
 // backend also stores the result before returning.
 func (h *Handler) editConfigFile(ctx context.Context, write func() error) error {
@@ -41,7 +47,7 @@ func (h *Handler) saveConfigLocked(c *gin.Context) error {
 	save := func() error {
 		return config.SaveConfigPreserveComments(h.configFilePath, h.cfg, c.GetBool(ConfigV8ContextKey))
 	}
-	if _, shared := h.tokenStore.(configEditor); !shared {
+	if !h.storeIsShared() {
 		return save()
 	}
 	var saved string
@@ -59,10 +65,27 @@ func (h *Handler) saveConfigLocked(c *gin.Context) error {
 		h.savedConfigHash = saved
 		return nil
 	}
-	if errors.Is(err, coreauth.ErrStoreConflict) {
-		h.adoptConfigFileLocked()
-	}
+	h.adoptConfigFileLocked()
 	return err
+}
+
+// persistUploadedAuth stores an uploaded credential file in a shared backend. Without
+// that the upload exists on this replica only and is gone after a restart, so the
+// caller must hear about it. Other stores keep persisting in the background.
+func (h *Handler) persistUploadedAuth(ctx context.Context, path string) error {
+	if !h.storeIsShared() {
+		return nil
+	}
+	persister, ok := h.tokenStore.(interface {
+		PersistAuthFiles(context.Context, string, ...string) error
+	})
+	if !ok {
+		return nil
+	}
+	if err := persister.PersistAuthFiles(ctx, "upload", path); err != nil {
+		return fmt.Errorf("the credential is not stored for the other replicas yet: %w", err)
+	}
+	return nil
 }
 
 func (h *Handler) configFileHash() string {
@@ -88,7 +111,17 @@ func (h *Handler) adoptConfigFileLocked() {
 			h.authCache.invalidate()
 		}
 	}
+	h.keepStoreAuthDirLocked(next)
 	h.cfg = next
+}
+
+// keepStoreAuthDirLocked puts the auth directory in use into a config read from the file.
+// A shared store keeps credentials in a directory of its own, whatever the file says. It
+// expects the caller to hold h.mu.
+func (h *Handler) keepStoreAuthDirLocked(next *config.Config) {
+	if h.cfg != nil && h.storeIsShared() {
+		next.AuthDir = h.cfg.AuthDir
+	}
 }
 
 // configSaveStatus is 409 for an edit another replica got ahead of, 500 otherwise.

@@ -58,7 +58,7 @@ func EnsureRefreshBucket(ctx context.Context, js jetstream.JetStream, spec Bucke
 	if err := verifyRefreshBucket(ctx, js, kv, spec); err != nil {
 		return nil, err
 	}
-	return kv, nil
+	return readFromLeader(ctx, js, kv)
 }
 
 const journalRemedy = "refresh workers will not start; recreate the bucket as documented, since a journal that drifted may have lost claims"

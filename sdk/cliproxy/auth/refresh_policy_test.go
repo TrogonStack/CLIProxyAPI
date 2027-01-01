@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
@@ -89,5 +90,25 @@ func TestBindRefreshJournalGuardsRefreshesOutsideTheManager(t *testing.T) {
 	plain, err := (*Manager)(nil).BindRefreshJournal(context.Background(), auth)
 	if err != nil || plain != context.Background() {
 		t.Fatalf("without a manager = %v, %v; want the context unchanged", plain, err)
+	}
+}
+
+// Stopping between the provider's answer and the save would lose the new grant.
+func TestStoppingWaitsForSharedRefreshesStartedByRequests(t *testing.T) {
+	store := sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}
+	manager := NewManager(store, nil, nil)
+	auth := &Auth{ID: "a", Provider: "single-use", Metadata: map[string]any{"access_token": "held"}}
+	_, release, held, err := manager.guardSharedRefresh(context.Background(), store, auth, &countingRefreshExecutor{id: "single-use"}, false, "held")
+	if err != nil || held {
+		t.Fatalf("guard = held %v, %v", held, err)
+	}
+	expired, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := manager.StopAutoRefreshContext(expired); err == nil {
+		t.Fatal("stopping did not wait for the refresh")
+	}
+	release()
+	if err := manager.StopAutoRefreshContext(context.Background()); err != nil {
+		t.Fatalf("stopping after the refresh: %v", err)
 	}
 }

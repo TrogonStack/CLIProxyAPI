@@ -88,14 +88,35 @@ func TestJournalRefreshRecoversWhenEveryReceiptExpired(t *testing.T) {
 	}
 }
 
-func TestJournalRefreshNeverResendsARotatedGrant(t *testing.T) {
-	provider := &reuseProvider{journal: NewMemoryRefreshJournal(), life: -time.Hour, rotate: true}
+// The process that refreshed died before saving the credential, and nobody asked
+// again until the new access token had expired. The new grant was never sent.
+func TestLateCallerRecoversTheUnspentGrantOfAnExpiredReceipt(t *testing.T) {
+	journal := NewMemoryRefreshJournal()
 	held := RefreshBaseline{AccessToken: "at-0", Expiry: time.Now().Add(-2 * time.Hour)}
+	provider := &reuseProvider{journal: journal, life: -time.Hour, rotate: true}
 	if _, err := provider.refresh(t, "spent", held); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.refresh(t, "spent", held); !IsRefreshOutcomeUnknown(err) || provider.sent != 1 {
-		t.Fatalf("spent grant = %v after %d requests, want no second request", err, provider.sent)
+	late, err := provider.refresh(t, "spent", held)
+	if err != nil || late.RefreshToken != "spent-1" || provider.sent != 1 {
+		t.Fatalf("late caller = %+v, %v after %d requests, want the new grant and no second request", late, err, provider.sent)
+	}
+	provider.life = time.Hour
+	next, err := provider.refresh(t, late.RefreshToken, late.baseline())
+	if err != nil || next.AccessToken != "at-2" || provider.sent != 2 {
+		t.Fatalf("refresh with the recovered grant = %+v, %v after %d requests", next, err, provider.sent)
+	}
+
+	// Codex walks the same chain with its own code.
+	run := func() (reuseToken, error) {
+		return reuseToken{AccessToken: "codex-1", RefreshToken: "codex-next", Expired: time.Now().Add(-time.Minute).Format(time.RFC3339)}, nil
+	}
+	if _, err := journalRefresh(context.Background(), journal, "codex", "codex-spent", run, decodeReuseToken); err != nil {
+		t.Fatal(err)
+	}
+	never := func() (reuseToken, error) { t.Error("the spent grant was sent again"); return reuseToken{}, nil }
+	if got, err := journalRefresh(context.Background(), journal, "codex", "codex-spent", never, decodeReuseToken); err != nil || got.RefreshToken != "codex-next" {
+		t.Fatalf("late codex caller = %+v, %v", got, err)
 	}
 }
 

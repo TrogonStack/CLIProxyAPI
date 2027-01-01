@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 
@@ -19,6 +20,9 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
+
+// closeFlushTimeout bounds how long closing waits to store what an outage held back.
+const closeFlushTimeout = 5 * time.Second
 
 // configSyncAttempts bounds how often a bootstrap retries a config race.
 const configSyncAttempts = 5
@@ -70,21 +74,21 @@ func NewStore(nc *nats.Conn, boot *Bootstrapped, settings StoreSettings, spoolDi
 	if err != nil {
 		return nil, err
 	}
-	origin := WithOrigin(replicaID)
-	auth, err := NewAuthStore(NewKV(settings.BucketName(BucketAuth), boot.Bucket(settings, BucketAuth), origin), filepath.Join(root, "auths"))
+	origin, connection := WithOrigin(replicaID), WithConnection(nc)
+	auth, err := NewAuthStore(NewKV(settings.BucketName(BucketAuth), boot.Bucket(settings, BucketAuth), origin, connection), filepath.Join(root, "auths"))
 	if err != nil {
 		return nil, err
 	}
-	cfg := NewConfigStore(NewKV(settings.BucketName(BucketConfig), boot.Bucket(settings, BucketConfig), origin))
+	cfg := NewConfigStore(NewKV(settings.BucketName(BucketConfig), boot.Bucket(settings, BucketConfig), origin, connection))
 	return &Store{
 		nc:         nc,
 		replicaID:  replicaID,
 		auth:       auth,
 		config:     cfg,
-		journal:    NewRefreshJournal(NewKV(settings.BucketName(BucketRefresh), boot.Bucket(settings, BucketRefresh), origin)),
+		journal:    NewRefreshJournal(NewKV(settings.BucketName(BucketRefresh), boot.Bucket(settings, BucketRefresh), origin, connection)),
 		refresh:    boot.Refresh,
-		leases:     NewKV(settings.BucketName(BucketLease), boot.Bucket(settings, BucketLease), origin),
-		cooldown:   NewCooldownStore(NewKV(settings.BucketName(BucketCooldown), boot.Bucket(settings, BucketCooldown), origin)),
+		leases:     NewKV(settings.BucketName(BucketLease), boot.Bucket(settings, BucketLease), origin, connection),
+		cooldown:   NewCooldownStore(NewKV(settings.BucketName(BucketCooldown), boot.Bucket(settings, BucketCooldown), origin, connection)),
 		spoolRoot:  root,
 		configPath: filepath.Join(configDir, "config.yaml"),
 	}, nil
@@ -118,7 +122,11 @@ func (s *Store) StartSync(ctx context.Context) {
 	done := make(chan struct{})
 	s.done = done
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		s.auth.retryHeld(ctx)
+	}()
 	go func() {
 		defer wg.Done()
 		s.auth.kv.Follow(ctx, s.auth.applyEvent)
@@ -149,7 +157,9 @@ func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.journal.flush(closeFlushTimeout)
 	s.stopSync()
+	s.auth.flushHeld(closeFlushTimeout)
 	if s.nc != nil {
 		s.nc.Close()
 	}
@@ -334,14 +344,25 @@ func (s *Store) PersistConfig(ctx context.Context) error {
 func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
+	before, errBefore := os.ReadFile(s.configPath)
 	if err := write(); err != nil {
 		return err
 	}
+	stored := false
+	defer func() {
+		// An edit that was not stored must not stay in effect on this replica only.
+		if !stored && errBefore == nil {
+			if err := writeFileAtomic(s.configPath, before); err != nil {
+				log.WithError(err).Warn("nats store: failed to undo a config edit that was not stored")
+			}
+		}
+	}()
 	data, err := os.ReadFile(s.configPath)
 	if err != nil {
 		return fmt.Errorf("nats store: read config file: %w", err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
+		stored = true
 		return nil
 	}
 	// Store what the startup rewrites make of the file, so a hand edit cannot
@@ -351,16 +372,19 @@ func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 		return fmt.Errorf("nats store: prepare config: %w", err)
 	}
 	if data == nil {
+		stored = true
 		return nil
 	}
 	s.mu.Lock()
 	unchanged := bytes.Equal(s.configData, []byte(normalizeLineEndings(string(data))))
 	s.mu.Unlock()
 	if unchanged {
+		stored = true
 		return nil
 	}
 	_, err = s.config.Write(ctx, data)
 	if err == nil {
+		stored = true
 		s.rememberConfig(data)
 		return nil
 	}
@@ -374,12 +398,15 @@ func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 	if errWrite := s.writeConfigFile(remote); errWrite != nil {
 		return errWrite
 	}
+	stored = true
 	return err
 }
 
 // PersistAuthFiles stores the given spool credential files in the bucket, and
-// removes the credentials whose files are gone or empty.
+// removes the credentials whose files are gone. One that cannot be stored does
+// not keep the others from being stored.
 func (s *Store) PersistAuthFiles(ctx context.Context, _ string, paths ...string) error {
+	var failed []error
 	for _, raw := range paths {
 		path := strings.TrimSpace(raw)
 		if path == "" {
@@ -390,19 +417,9 @@ func (s *Store) PersistAuthFiles(ctx context.Context, _ string, paths ...string)
 			log.WithError(err).Warnf("nats store: ignoring auth path %s", path)
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.auth.AuthDir(), filepath.FromSlash(id)))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("nats store: read auth file: %w", err)
-		}
-		if err != nil || len(data) == 0 {
-			if err := s.auth.DeleteObserved(ctx, id); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := s.auth.PutFile(ctx, id, data); err != nil {
-			return err
+		if err := s.auth.PersistFile(ctx, id); err != nil {
+			failed = append(failed, err)
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }

@@ -20,7 +20,9 @@ import (
 type committingStore struct {
 	memoryAuthStore
 	commitErr error
-	commits   int
+	// persistErr is what storing an uploaded credential answers.
+	persistErr error
+	commits    int
 }
 
 func (s *committingStore) EditConfig(_ context.Context, write func() error) error {
@@ -143,5 +145,75 @@ func TestPluginChangesReportASharedStoreConflict(t *testing.T) {
 	}
 	if store.commits != 2 {
 		t.Fatalf("commits = %d, want 2", store.commits)
+	}
+}
+
+func (s *committingStore) PersistAuthFiles(context.Context, string, ...string) error {
+	return s.persistErr
+}
+
+func TestUploadReportsACredentialThatWasNotShared(t *testing.T) {
+	store := &committingStore{persistErr: errors.New("bucket unavailable")}
+	h, router := newCommitHandler(t, store)
+	h.cfg.AuthDir = t.TempDir()
+	h.authManager = coreauth.NewManager(nil, nil, nil)
+	router.PUT("/auth-files", h.UploadAuthFile)
+	body := `{"type":"xai","email":"someone@example.com","access_token":"at","refresh_token":"rt"}`
+	if rec := putJSON(router, "/auth-files?name=someone.json", body); rec.Code < 500 {
+		t.Fatalf("status = %d, want the failure reported, body=%s", rec.Code, rec.Body.String())
+	}
+	store.persistErr = nil
+	if rec := putJSON(router, "/auth-files?name=someone.json", body); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// The file names a directory of its own, which a shared store does not use.
+func TestConfigWritesKeepTheAuthDirOfASharedStore(t *testing.T) {
+	const yaml = "config-version: 8\nserver: {port: 8318}\noauth: {auth-dir: /elsewhere}\n"
+	for name, tc := range map[string]struct {
+		store     coreauth.Store
+		url, body string
+		kept      bool
+	}{
+		"failed edit":       {&committingStore{commitErr: errors.New("bucket unavailable")}, "/debug", `{"value":true}`, true},
+		"uploaded file":     {&committingStore{}, "/config.yaml", yaml, true},
+		"uploaded v8 file":  {&committingStore{}, "/v8/config.yaml", yaml, true},
+		"store of this one": {&memoryAuthStore{}, "/config.yaml", yaml, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, router := newCommitHandler(t, tc.store)
+			router.PUT("/v8/config.yaml", h.ConfigV8)
+			h.cfg.AuthDir = "/spool/auths"
+			rec := putJSON(router, tc.url, tc.body)
+			if got := h.cfg.AuthDir; (got == "/spool/auths") != tc.kept {
+				t.Fatalf("auth dir = %s after status %d %s, want the one of the store: %v", got, rec.Code, rec.Body.String(), tc.kept)
+			}
+			if tc.url != "/debug" && h.cfg.Port != 8318 {
+				t.Fatalf("the config was not replaced: status %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+type countingUploadStore struct {
+	committingStore
+	persisted int
+}
+
+func (s *countingUploadStore) PersistAuthFiles(context.Context, string, ...string) error {
+	s.persisted++
+	return s.persistErr
+}
+
+func TestV8UploadIsPersistedOnce(t *testing.T) {
+	store := &countingUploadStore{}
+	h := &Handler{tokenStore: store, authManager: coreauth.NewManager(nil, nil, nil)}
+	if err := h.reconcileV8UploadedAuths(context.Background(), filepath.Join(t.TempDir(), "a.json"), nil); err != nil || store.persisted != 1 {
+		t.Fatalf("upload = %v after %d writes, want one", err, store.persisted)
+	}
+	store.persistErr = errors.New("bucket unavailable")
+	if err := h.reconcileV8UploadedAuths(context.Background(), filepath.Join(t.TempDir(), "a.json"), nil); err == nil {
+		t.Fatal("an upload that is not shared was not reported")
 	}
 }

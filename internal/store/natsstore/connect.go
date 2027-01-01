@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	// DefaultConnectTimeout bounds one connection attempt and the initial wait.
+	// DefaultConnectTimeout bounds the wait for the first connection.
 	DefaultConnectTimeout = 30 * time.Second
 	// MaxReconnectDelay caps the exponential reconnect backoff.
 	MaxReconnectDelay = 30 * time.Second
@@ -124,6 +124,10 @@ func buildOptions(cfg Config, env Lookup) ([]nats.Option, error) {
 	return opts, nil
 }
 
+// dialTimeout bounds one attempt to reach a server. The client keeps its lock during
+// an attempt, so everything else that uses the connection waits for it to end.
+const dialTimeout = 2 * time.Second
+
 // Connect opens a client connection that keeps reconnecting with capped backoff,
 // and waits until the first connection is up or the timeout or context ends.
 // Server addresses are logged with any URL userinfo removed, and secrets never are.
@@ -147,7 +151,9 @@ func Connect(ctx context.Context, cfg Config, env Lookup, timeout time.Duration)
 		nats.Name(clientName),
 		nats.RetryOnFailedConnect(true),
 		nats.MaxReconnects(-1),
-		nats.Timeout(timeout),
+		nats.Timeout(min(timeout, dialTimeout)),
+		// The client would look names up without a limit, see dialTimeout.
+		nats.SkipHostLookup(),
 		nats.CustomReconnectDelay(reconnectDelay),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			remember(err)

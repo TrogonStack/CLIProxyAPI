@@ -46,6 +46,10 @@ type sharedRefreshState struct {
 	// refreshRequested is how long each credential was parked when its refresh
 	// was handed to the dispatcher.
 	refreshRequested map[string]time.Time
+	// refreshRetrying holds the credentials, each with its rejected token, whose refresh
+	// is being repeated in the background, see retryUnsentRefresh. Like the rest it is
+	// guarded by Manager.mu.
+	refreshRetrying map[string]struct{}
 }
 
 // RefreshQueueHost is implemented by a store whose replicas share a refresh

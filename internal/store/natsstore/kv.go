@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -47,12 +48,18 @@ type Entry struct {
 	Base uint64
 }
 
+// kvOperationTimeout bounds one request to the bucket. A request lost while the
+// connection drops is never answered, so waiting longer only delays the retry.
+const kvOperationTimeout = 5 * time.Second
+
 // KV wraps a bucket so callers work with identifiers and revisions and never
 // with encoded keys. Every write is a compare-and-swap; there is no blind put.
 type KV struct {
 	bucket string
 	kv     jetstream.KeyValue
 	origin string
+	// connected tells whether requests reach a server now, nil when that is not known.
+	connected func() bool
 	// onWatch observes each watch Follow opens, for tests that drop it.
 	onWatch func(jetstream.KeyWatcher)
 }
@@ -64,6 +71,24 @@ type KVOption func(*KV)
 // wrote it. Without it values are stored raw, as the earlier backend did.
 // Reads accept both formats either way.
 func WithOrigin(origin string) KVOption { return func(k *KV) { k.origin = origin } }
+
+// WithConnection makes every request wait for a connection first. The client would keep a
+// request made without one and send it on reconnecting, long after its caller gave up.
+func WithConnection(nc *nats.Conn) KVOption { return func(k *KV) { k.connected = nc.IsConnected } }
+
+// connectionCheck is the pause between looks at a lost connection.
+const connectionCheck = 50 * time.Millisecond
+
+func (k *KV) awaitConnection(ctx context.Context) error {
+	for k.connected != nil && !k.connected() {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("bucket %s cannot be reached: %w", k.bucket, ctx.Err())
+		case <-time.After(connectionCheck):
+		}
+	}
+	return nil
+}
 
 // NewKV wraps the bucket handle.
 func NewKV(bucket string, kv jetstream.KeyValue, opts ...KVOption) *KV {
@@ -87,6 +112,11 @@ func (k *KV) wrap(value []byte, base uint64) ([]byte, error) {
 
 // Get returns the live value for the identifier, or ErrNotFound.
 func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return Entry{}, err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return Entry{}, err
@@ -103,6 +133,11 @@ func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
 
 // Create writes a value only if the key has no live value.
 func (k *KV) Create(ctx context.Context, id string, value []byte) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return 0, err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -148,6 +183,11 @@ func (k *KV) CreateOnce(ctx context.Context, id string, value []byte) (uint64, e
 
 // Update writes a value only if the key is still at the expected revision.
 func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint64) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return 0, err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -165,6 +205,11 @@ func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint6
 
 // Delete removes the key only if it is still at the expected revision.
 func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return err
@@ -173,6 +218,41 @@ func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
 		return k.writeError("delete", id, err)
 	}
 	return nil
+}
+
+// deletedAt returns the revision of the delete marker a missing key has, or zero.
+func (k *KV) deletedAt(ctx context.Context, id string) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return 0, err
+	}
+	key, err := EncodeKey(id)
+	if err != nil {
+		return 0, err
+	}
+	if leader, ok := k.kv.(*leaderKV); ok {
+		entry, err := leader.last(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || err == nil && entry.op == jetstream.KeyValuePut {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("failed to read %s from %s: %w", id, k.bucket, err)
+		}
+		return entry.Revision(), nil
+	}
+	history, err := k.kv.History(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || err == nil && len(history) == 0 {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("failed to read the history of %s in %s: %w", id, k.bucket, err)
+	}
+	last := history[len(history)-1]
+	if last.Operation() == jetstream.KeyValuePut {
+		return 0, nil
+	}
+	return last.Revision(), nil
 }
 
 // List returns every live entry in key order. Keys deleted while listing are skipped.
@@ -202,8 +282,20 @@ func (k *KV) List(ctx context.Context) ([]Entry, error) {
 	return entries, nil
 }
 
+// isRevisionConflict reports a write that lost to another one. Replicated buckets
+// answer with a different code than single ones, and the client maps the codes to
+// different errors depending on the operation.
+func isRevisionConflict(err error) bool {
+	if errors.Is(err, jetstream.ErrKeyExists) || errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
+		return true
+	}
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) &&
+		(apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence || apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequenceConstant)
+}
+
 func (k *KV) writeError(op, id string, err error) error {
-	if errors.Is(err, jetstream.ErrKeyExists) {
+	if isRevisionConflict(err) {
 		return &ConflictError{Bucket: k.bucket, ID: id}
 	}
 	return fmt.Errorf("failed to %s %s in %s: %w", op, id, k.bucket, err)

@@ -32,6 +32,7 @@ type Server struct {
 type settings struct {
 	serverArgs []string
 	mounts     []string
+	runArgs    []string
 }
 
 // Option customizes the container.
@@ -88,6 +89,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 	for _, mount := range cfg.mounts {
 		args = append(args, "-v", mount)
 	}
+	args = append(args, cfg.runArgs...)
 	args = append(args, image, "-js", "-sd", "/data")
 	args = append(args, cfg.serverArgs...)
 
@@ -134,4 +136,40 @@ func waitReady(t testing.TB, addr string) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("NATS server at %s did not become ready", addr)
+}
+
+// StartCluster launches a cluster of three JetStream servers and returns the one
+// clients should use. Replicated streams answer some requests differently from a
+// single server, so what depends on that is tested against a cluster.
+func StartCluster(t testing.TB) *Server {
+	t.Helper()
+	const nodes = 3
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	network := fmt.Sprintf("natstest-%d-%d", os.Getpid(), time.Now().UnixNano())
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker is not installed")
+	}
+	if _, err := docker(ctx, "network", "create", network); err != nil {
+		t.Skipf("cannot create a network for the cluster: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		_, _ = docker(stopCtx, "network", "rm", network)
+	})
+	routes := make([]string, nodes)
+	for i := range routes {
+		routes[i] = fmt.Sprintf("nats://%s-%d:6222", network, i)
+	}
+	var first *Server
+	for i := range nodes {
+		name := fmt.Sprintf("%s-%d", network, i)
+		srv := Start(t, func(s *settings) { s.runArgs = append(s.runArgs, "--name", name, "--network", network) },
+			WithArgs("-n", name, "--cluster_name", network, "--cluster", "nats://0.0.0.0:6222", "--no_advertise", "--routes", strings.Join(routes, ",")))
+		if first == nil {
+			first = srv
+		}
+	}
+	return first
 }

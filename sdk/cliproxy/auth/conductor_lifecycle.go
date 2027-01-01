@@ -972,6 +972,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if mode != updateModeRefresh && !outerChanged {
 		persistCtx = WithCodexDiskOuterProtection(ctx)
 	}
+	persistCtx = withRefreshedFrom(persistCtx, mode, base)
 	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(persistCtx, auth)
 	if errPersist != nil {
 		// A minted Meta key must reach the store before requests can use it.

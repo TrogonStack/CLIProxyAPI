@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	log "github.com/sirupsen/logrus"
 )
 
 // RefreshJournal keeps refresh grant claims and receipts in the refresh bucket.
@@ -33,10 +34,19 @@ type RefreshJournal struct {
 	unconfirmed map[string]map[string]struct{}
 	// held is the claim this process won per grant. Only that exact claim is
 	// completed or released, never one another replica made since.
-	held map[string][]byte
+	held map[string]heldClaim
 	// pendingGrace is how long a claim without a receipt counts as an exchange
 	// still running somewhere, after which its outcome is taken as lost.
 	pendingGrace time.Duration
+	// inProgressWait is how long a caller waits for a replica that is exchanging
+	// the same grant, so that it can use the result instead of failing.
+	inProgressWait time.Duration
+	// recordWait is how long a caller waits for the outcome of its exchange to be
+	// recorded before recording goes on without it.
+	recordWait time.Duration
+
+	// recording counts outcomes and unused claims still being settled in the background.
+	recording sync.WaitGroup
 }
 
 // releasedRefreshClaim marks a claim whose grant was not consumed. It is stored
@@ -51,8 +61,11 @@ func NewRefreshJournal(kv *KV) *RefreshJournal {
 	return &RefreshJournal{
 		kv:           kv,
 		unconfirmed:  make(map[string]map[string]struct{}),
-		held:         make(map[string][]byte),
+		held:         make(map[string]heldClaim),
 		pendingGrace: refreshPendingGrace,
+
+		inProgressWait: refreshInProgressWait,
+		recordWait:     refreshRecordWait,
 	}
 }
 
@@ -63,7 +76,10 @@ const (
 	refreshJournalRetryMax = 2 * time.Second
 	// refreshPendingGrace outlasts a provider call and the retries that record
 	// its outcome.
-	refreshPendingGrace = 2 * time.Minute
+	refreshPendingGrace    = 2 * time.Minute
+	refreshInProgressWait  = 20 * time.Second
+	refreshInProgressCheck = 200 * time.Millisecond
+	refreshRecordWait      = 10 * time.Second
 	// refreshClaimCleanup bounds how long a claim nobody uses is chased after a
 	// write that was not confirmed, and refreshClaimLanding how long such a
 	// write may still be on its way.
@@ -105,7 +121,11 @@ func (j *RefreshJournal) notClaimed(key string, claim []byte, err error) error {
 	}
 	j.unconfirmed[key][string(claim)] = struct{}{}
 	j.mu.Unlock()
-	go j.releaseUnused(key, claim)
+	j.recording.Add(1)
+	go func() {
+		defer j.recording.Done()
+		j.releaseUnused(key, claim)
+	}()
 	return &codex.RefreshPreSendError{Stage: "claim", Cause: err}
 }
 
@@ -117,23 +137,33 @@ func (j *RefreshJournal) isUnconfirmed(key string, claim []byte) bool {
 }
 
 // won records the claim this process holds from now on.
-func (j *RefreshJournal) won(key string, claim []byte) {
+func (j *RefreshJournal) won(key string, claim []byte, revision uint64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	delete(j.unconfirmed, key)
-	j.held[key] = claim
+	j.held[key] = heldClaim{value: claim, revision: revision}
 }
 
-func (j *RefreshJournal) heldClaim(key string) []byte {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.held[key]
+// heldClaim is a claim with the revision it was stored at.
+type heldClaim struct {
+	value    []byte
+	revision uint64
 }
 
-func (j *RefreshJournal) settled(key string) {
+func (j *RefreshJournal) heldClaim(key string) (heldClaim, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	delete(j.held, key)
+	claim, ok := j.held[key]
+	return claim, ok
+}
+
+// settled forgets a claim, unless the grant was claimed anew since.
+func (j *RefreshJournal) settled(key string, claim heldClaim) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.held[key].revision == claim.revision {
+		delete(j.held, key)
+	}
 }
 
 // releaseUnused gives back a claim whose caller sent nothing, once the bucket
@@ -141,13 +171,17 @@ func (j *RefreshJournal) settled(key string) {
 func (j *RefreshJournal) releaseUnused(key string, claim []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), refreshClaimCleanup)
 	defer cancel()
-	started := time.Now()
+	// Counted from the first answer: the write may land once the bucket is back.
+	var answered time.Time
 	_ = untilRecorded(ctx, func() (bool, error) {
 		attempt, cancelAttempt := context.WithTimeout(ctx, refreshClaimLanding)
 		defer cancelAttempt()
 		entry, err := j.kv.Get(attempt, key)
 		if errors.Is(err, ErrNotFound) {
-			return time.Since(started) < refreshClaimLanding, err
+			if answered.IsZero() {
+				answered = time.Now()
+			}
+			return time.Since(answered) < refreshClaimLanding, err
 		}
 		if err != nil {
 			return true, err
@@ -158,6 +192,46 @@ func (j *RefreshJournal) releaseUnused(key string, claim []byte) {
 		_, err = j.kv.Update(attempt, key, []byte(releasedRefreshClaim), entry.Revision)
 		return true, err
 	})
+}
+
+// record stores the outcome of an exchange. It reports an outcome that cannot be
+// stored, but not one that is merely late: that one is stored in the background.
+func (j *RefreshJournal) record(ctx context.Context, key string, claim heldClaim, attempt func(context.Context) (retry bool, err error)) error {
+	late := false
+	run := func(ctx context.Context) error {
+		return untilRecorded(ctx, func() (bool, error) {
+			retry, err := attempt(ctx)
+			late = retry
+			return retry, err
+		})
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, j.recordWait)
+	err := run(waitCtx)
+	cancel()
+	if err == nil || !late {
+		j.settled(key, claim)
+		return err
+	}
+	log.WithError(err).Warn("nats store: a refresh outcome is not recorded yet, recording it in the background")
+	j.recording.Add(1)
+	go func() {
+		defer j.recording.Done()
+		defer j.settled(key, claim)
+		if err := run(context.Background()); err != nil {
+			log.WithError(err).Error("nats store: a refresh outcome could not be recorded")
+		}
+	}()
+	return nil
+}
+
+// flush waits for outcomes still being recorded, for at most timeout.
+func (j *RefreshJournal) flush(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() { j.recording.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
 }
 
 // untilRecorded repeats record while the bucket is unavailable, until ctx ends.
@@ -206,16 +280,16 @@ func (j *RefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, er
 	if err != nil {
 		return false, &codex.RefreshPreSendError{Stage: "claim", Cause: err}
 	}
-	_, err = j.kv.CreateOnce(ctx, key, claim)
+	revision, err := j.kv.CreateOnce(ctx, key, claim)
 	if err == nil {
-		j.won(key, claim)
+		j.won(key, claim, revision)
 		return true, nil
 	}
 	if !errors.Is(err, ErrConflict) {
 		return false, j.notClaimed(key, claim, err)
 	}
 	for {
-		entry, err := j.kv.Get(ctx, key)
+		entry, err := j.awaitOutcome(ctx, key)
 		if errors.Is(err, ErrNotFound) {
 			return false, nil
 		}
@@ -223,14 +297,11 @@ func (j *RefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, er
 			return false, &codex.RefreshPreSendError{Stage: "claim", Cause: err}
 		}
 		if !bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) && !j.isUnconfirmed(key, entry.Value) {
-			if isPendingClaim(entry.Value) && time.Since(entry.Modified) < j.pendingGrace {
-				return false, &codex.RefreshPreSendError{Stage: "claim", Cause: errRefreshInProgress}
-			}
 			return false, nil
 		}
-		_, err = j.kv.Update(ctx, key, claim, entry.Revision)
+		revision, err := j.kv.Update(ctx, key, claim, entry.Revision)
 		if err == nil {
-			j.won(key, claim)
+			j.won(key, claim, revision)
 			return true, nil
 		}
 		// A conflict means the entry just changed, possibly to released by this
@@ -241,20 +312,45 @@ func (j *RefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, er
 	}
 }
 
-// RefreshRead returns the receipt, the pending marker for a claim without one,
-// or nil when the grant was never claimed or its claim was released.
+// awaitOutcome reads the entry of a grant. While another replica is exchanging it, the
+// call waits for the outcome, and fails with errRefreshInProgress when that takes too
+// long. A claim older than the grace period is returned as it is: its outcome is lost.
+func (j *RefreshJournal) awaitOutcome(ctx context.Context, key string) (Entry, error) {
+	waitUntil := time.Now().Add(j.inProgressWait)
+	for {
+		entry, err := j.kv.Get(ctx, key)
+		if err != nil || !isPendingClaim(entry.Value) || j.isUnconfirmed(key, entry.Value) || time.Since(entry.Modified) >= j.pendingGrace {
+			return entry, err
+		}
+		if !time.Now().Before(waitUntil) {
+			return Entry{}, errRefreshInProgress
+		}
+		select {
+		case <-ctx.Done():
+			return Entry{}, errRefreshInProgress
+		case <-time.After(refreshInProgressCheck):
+		}
+	}
+}
+
+// RefreshRead returns the receipt, the pending marker for a claim whose outcome was
+// lost, or nil when the grant was never claimed or its claim was released. A caller
+// following receipts can arrive at a grant that is being exchanged right now, which it
+// must not take for a lost one, so that exchange is waited for.
 func (j *RefreshJournal) RefreshRead(ctx context.Context, key string) ([]byte, error) {
 	if err := validRefreshKey(key); err != nil {
 		return nil, err
 	}
-	entry, err := j.kv.Get(ctx, key)
+	entry, err := j.awaitOutcome(ctx, key)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		// Reading sends nothing, so the caller can simply try again.
+		return nil, &codex.RefreshPreSendError{Stage: "receipt-read", Cause: err}
 	}
-	if bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) {
+	// The caller of an unconfirmed claim sent nothing, so its grant is as good as unclaimed.
+	if bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) || j.isUnconfirmed(key, entry.Value) {
 		return nil, nil
 	}
 	if isPendingClaim(entry.Value) {
@@ -265,17 +361,23 @@ func (j *RefreshJournal) RefreshRead(ctx context.Context, key string) ([]byte, e
 
 // RefreshComplete saves the receipt over the pending claim. It fails when the
 // claim is missing or already completed, and never overwrites a receipt. While
-// the bucket is unavailable it keeps trying until ctx ends.
+// the bucket is unavailable it keeps trying, after a while in the background: the
+// caller holds the only copy of the new tokens and must not be made to drop them.
 func (j *RefreshJournal) RefreshComplete(ctx context.Context, key string, receipt []byte) error {
 	if err := validRefreshKey(key); err != nil {
 		return err
 	}
-	claim := j.heldClaim(key)
-	if claim == nil {
+	claim, ok := j.heldClaim(key)
+	if !ok {
 		return fmt.Errorf("refresh receipt claim missing")
 	}
-	defer j.settled(key)
-	return untilRecorded(ctx, func() (bool, error) {
+	return j.record(ctx, key, claim, func(ctx context.Context) (bool, error) {
+		// Only this process writes over its claim, so a write at that revision needs no
+		// read first. One is made to find out why it was refused.
+		_, err := j.kv.Update(ctx, key, receipt, claim.revision)
+		if !errors.Is(err, ErrConflict) {
+			return true, err
+		}
 		entry, err := j.kv.Get(ctx, key)
 		if errors.Is(err, ErrNotFound) {
 			return false, fmt.Errorf("refresh receipt claim missing")
@@ -287,29 +389,29 @@ func (j *RefreshJournal) RefreshComplete(ctx context.Context, key string, receip
 			// An earlier attempt landed without its confirmation arriving.
 			return false, nil
 		}
-		if !bytes.Equal(entry.Value, claim) {
+		if !bytes.Equal(entry.Value, claim.value) {
 			return false, fmt.Errorf("refresh receipt already completed")
 		}
-		if _, err := j.kv.Update(ctx, key, receipt, entry.Revision); err != nil {
-			return true, err
-		}
-		return false, nil
+		return true, &ConflictError{Bucket: j.kv.bucket, ID: key}
 	})
 }
 
 // RefreshRelease gives back the claim this process holds on a grant that was not
 // consumed, so the grant can be claimed again. It does nothing without a claim.
-// While the bucket is unavailable it keeps trying until ctx ends.
+// While the bucket is unavailable it keeps trying, after a while in the background.
 func (j *RefreshJournal) RefreshRelease(ctx context.Context, key string) error {
 	if err := validRefreshKey(key); err != nil {
 		return err
 	}
-	claim := j.heldClaim(key)
-	if claim == nil {
+	claim, ok := j.heldClaim(key)
+	if !ok {
 		return nil
 	}
-	defer j.settled(key)
-	return untilRecorded(ctx, func() (bool, error) {
+	return j.record(ctx, key, claim, func(ctx context.Context) (bool, error) {
+		_, err := j.kv.Update(ctx, key, []byte(releasedRefreshClaim), claim.revision)
+		if !errors.Is(err, ErrConflict) {
+			return true, err
+		}
 		entry, err := j.kv.Get(ctx, key)
 		if errors.Is(err, ErrNotFound) {
 			return false, nil
@@ -317,14 +419,11 @@ func (j *RefreshJournal) RefreshRelease(ctx context.Context, key string) error {
 		if err != nil {
 			return true, err
 		}
-		if !bytes.Equal(entry.Value, claim) {
+		if !bytes.Equal(entry.Value, claim.value) {
 			// An earlier attempt landed, and the grant may be claimed again already.
 			return false, nil
 		}
-		if _, err := j.kv.Update(ctx, key, []byte(releasedRefreshClaim), entry.Revision); err != nil {
-			return true, err
-		}
-		return false, nil
+		return true, &ConflictError{Bucket: j.kv.bucket, ID: key}
 	})
 }
 

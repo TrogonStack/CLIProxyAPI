@@ -183,11 +183,14 @@ func journalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 			seen[key] = true
 			receipt, errRead := journal.RefreshRead(ctx, key)
 			if errRead != nil {
+				if IsRefreshPreSendError(errRead) {
+					return zero, errRead
+				}
 				return zero, &RefreshOutcomeUnknownError{Stage: "receipt-read", Cause: errRead}
 			}
 			if len(receipt) == 0 {
 				if len(seen) > 1 {
-					return usableRefreshReceipt(value, expires)
+					return unspentRefreshReceipt(value)
 				}
 				return zero, &RefreshPreSendError{Stage: "claim-released"}
 			}

@@ -245,6 +245,13 @@ func (f *flakyKeyValue) Update(ctx context.Context, key string, value []byte, re
 	return 0, context.DeadlineExceeded
 }
 
+func (f *flakyKeyValue) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	if f.failures.Add(-1) < 0 {
+		return f.KeyValue.Delete(ctx, key, opts...)
+	}
+	return context.DeadlineExceeded
+}
+
 func TestRefreshJournalOutageLeavesTheGrantUsable(t *testing.T) {
 	for name, land := range map[string]bool{"write lost": false, "confirmation lost": true} {
 		t.Run(name, func(t *testing.T) {
@@ -338,7 +345,7 @@ func TestRefreshJournalReleaseLeavesALaterClaimAlone(t *testing.T) {
 func TestRefreshJournalTreatsARecentClaimAsInProgress(t *testing.T) {
 	_, _, journals := openRefreshJournals(t, 2)
 	a, b := journals[0], journals[1]
-	b.pendingGrace = time.Minute
+	b.pendingGrace, b.inProgressWait = time.Minute, 0
 	ctx := testContext(t)
 	key := grantKey("a")
 	if claimed, err := a.RefreshClaim(ctx, key); err != nil || !claimed {
@@ -350,5 +357,52 @@ func TestRefreshJournalTreatsARecentClaimAsInProgress(t *testing.T) {
 	b.pendingGrace = 0
 	if claimed, err := b.RefreshClaim(ctx, key); claimed || err != nil {
 		t.Fatalf("claim of an abandoned exchange = %v, %v; want it treated as consumed", claimed, err)
+	}
+}
+
+func TestRefreshJournalWaitsForTheReplicaExchangingTheGrant(t *testing.T) {
+	_, _, journals := openRefreshJournals(t, 2)
+	a, b := journals[0], journals[1]
+	b.pendingGrace = time.Minute
+	ctx := testContext(t)
+	key := grantKey("b")
+	if claimed, err := a.RefreshClaim(ctx, key); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	completed := make(chan error, 1)
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		completed <- a.RefreshComplete(ctx, key, []byte(`{"value":{}}`))
+	}()
+	// A request that needs the tokens now gets them instead of an error.
+	if claimed, err := b.RefreshClaim(ctx, key); claimed || err != nil {
+		t.Fatalf("claim during the exchange = %v, %v; want the receipt to be awaited", claimed, err)
+	}
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+	if receipt, err := b.RefreshRead(ctx, key); err != nil || string(receipt) != `{"value":{}}` {
+		t.Fatalf("receipt = %q, %v", receipt, err)
+	}
+}
+
+// The caller holds the only copy of the new tokens, so an outage longer than it can
+// wait must not turn into an error that makes it drop them.
+func TestRefreshJournalRecordsTheReceiptAfterALongOutage(t *testing.T) {
+	settings, boot, journals := openRefreshJournals(t, 1)
+	journal, flaky := flakyJournal(settings, boot, false)
+	journal.recordWait = 50 * time.Millisecond
+	ctx := testContext(t)
+	key := grantKey("c")
+	if claimed, err := journal.RefreshClaim(ctx, key); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	flaky.failures.Store(4)
+	if err := journal.RefreshComplete(ctx, key, []byte(`{"value":{}}`)); err != nil {
+		t.Fatalf("complete during an outage = %v, want the tokens kept", err)
+	}
+	journal.flush(10 * time.Second)
+	if receipt, err := journals[0].RefreshRead(ctx, key); err != nil || string(receipt) != `{"value":{}}` {
+		t.Fatalf("receipt after the outage = %q, %v", receipt, err)
 	}
 }

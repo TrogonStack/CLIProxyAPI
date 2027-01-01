@@ -50,6 +50,9 @@ type openedBackend struct {
 // openBackendFunc starts a remote-backed store.
 type openBackendFunc func() (*openedBackend, error)
 
+// natsStartupTimeout outlasts a NATS cluster that starts along with the server.
+const natsStartupTimeout = 2 * time.Minute
+
 // warnIgnoredNatsBackend reports NATS settings that lose to another store, since a
 // stray variable is easy to leave behind.
 func warnIgnoredNatsBackend(lookup func(keys ...string) (string, bool), otherSelected bool) {
@@ -72,7 +75,7 @@ func detectNatsBackend(env backendEnv) openBackendFunc {
 		if err != nil {
 			return nil, fmt.Errorf("failed to read nats store settings: %w", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), natsStartupTimeout)
 		defer cancel()
 		nc, err := natsstore.Connect(ctx, natsstore.SettingsFromEnv(lookup).Resolve(), lookup, 0)
 		if err != nil {
@@ -121,4 +124,11 @@ func (b *openedBackend) activate() *config.Config {
 	b.cfg.AuthDir = b.authDir
 	b.ready()
 	return b.cfg
+}
+
+// close writes out what the store still holds and disconnects.
+func (b *openedBackend) close() {
+	if closer, ok := b.tokenStore.(interface{ Close() error }); ok {
+		_ = closer.Close()
+	}
 }

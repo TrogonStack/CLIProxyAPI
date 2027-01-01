@@ -249,7 +249,15 @@ func (q *RefreshQueue) Publish(ctx context.Context, req RefreshRequest) (bool, e
 		name = strconv.FormatUint(req.Version, 10)
 	}
 	msgID := token + ":" + name
-	ack, err := q.js.PublishMsg(ctx, &nats.Msg{Subject: subject, Data: body}, jetstream.WithMsgID(msgID))
+	publish := func() (*jetstream.PubAck, error) {
+		return q.js.PublishMsg(ctx, &nats.Msg{Subject: subject, Data: body}, jetstream.WithMsgID(msgID))
+	}
+	ack, err := publish()
+	// The other request may still be lost, so it is asked about until the answer is final.
+	for attempt := 0; isDuplicateInProcess(err) && attempt < maxSaveAttempts; attempt++ {
+		afterConflict(ctx, attempt)
+		ack, err = publish()
+	}
 	if err != nil {
 		if isSubjectFull(err) {
 			return false, nil
@@ -259,10 +267,20 @@ func (q *RefreshQueue) Publish(ctx context.Context, req RefreshRequest) (bool, e
 	return !ack.Duplicate, nil
 }
 
+// duplicateInProcessCode is JSStreamDuplicateMessageConflict, which the client does not name.
+const duplicateInProcessCode jetstream.ErrorCode = 10158
+
 // isSubjectFull reports the refusal of a request for a credential that already has one queued.
 func isSubjectFull(err error) bool {
 	var apiErr *jetstream.APIError
 	return errors.As(err, &apiErr) && strings.Contains(apiErr.Description, subjectFullText)
+}
+
+// isDuplicateInProcess reports the refusal of a request another replica is queuing at this
+// moment, which a replicated stream answers in place of a duplicate acknowledgement.
+func isDuplicateInProcess(err error) bool {
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == duplicateInProcessCode
 }
 
 // RefreshHandler performs one refresh request. Returning nil acknowledges it,
@@ -307,6 +325,8 @@ func (q *RefreshQueue) Consume(ctx context.Context, handle RefreshHandler) error
 	}
 	<-ctx.Done()
 	consumeCtx.Stop()
+	// A last delivery may still start a handler until the consumer is closed.
+	<-consumeCtx.Closed()
 	running.Wait()
 	return nil
 }

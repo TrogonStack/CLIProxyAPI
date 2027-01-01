@@ -608,6 +608,7 @@ func run() (exitStatus int) {
 		}
 		configFilePath = natsStore.configPath
 		cfg = natsStore.activate()
+		defer natsStore.close()
 	} else if configPath != "" {
 		configFilePath = configPath
 		cfg, err = config.LoadConfigOptional(configPath, isCloudDeploy)
