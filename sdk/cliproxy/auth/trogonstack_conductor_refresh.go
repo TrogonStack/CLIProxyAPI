@@ -124,24 +124,43 @@ func (m *Manager) repeatRefresh(id, failedAccessToken string) bool {
 	done := m.trackAutoRefreshLocked()
 	m.mu.Unlock()
 	defer done()
-	_, err := m.refreshAuthForRequest(context.Background(), id, failedAccessToken)
+	_, err := m.refreshUsable(context.Background(), id, failedAccessToken)
 	return codex.IsRefreshPreSendError(err)
 }
 
-// refreshRejected refreshes a credential whose access token was rejected. The refresh may
+// refreshUsable refreshes a credential that is needed right away. The refresh may
 // find a grant that somebody else obtained and never used, with an access token that has
 // expired since. That grant is stored by then, and refreshed again to get a usable token.
-func (m *Manager) refreshRejected(ctx context.Context, id, failedAccessToken string) (*Auth, error) {
+func (m *Manager) refreshUsable(ctx context.Context, id, failedAccessToken string) (*Auth, error) {
+	m.mu.RLock()
+	before := activeGrant(m.auths[id])
+	m.mu.RUnlock()
 	refreshed, err := m.refreshAuthForRequest(ctx, id, failedAccessToken)
 	if err != nil || refreshed == nil {
 		return refreshed, err
+	}
+	// Without a new grant nothing was recovered, and the old expiry may just be left over.
+	if grant := activeGrant(refreshed); grant == "" || grant == before {
+		return refreshed, nil
 	}
 	token := authAccessToken(refreshed)
 	expiry, known := refreshed.AccessTokenExpirationTime()
 	if token == "" || token == failedAccessToken || !known || expiry.IsZero() || expiry.After(time.Now()) {
 		return refreshed, nil
 	}
-	refreshed, err = m.refreshAuthForRequest(ctx, id, token)
+	again, err := m.refreshAuthForRequest(ctx, id, token)
+	// A caller repeating the refresh would look for the token that is gone by now.
 	m.retryUnsentRefresh(id, token, err)
-	return refreshed, err
+	return again, err
+}
+
+// activeGrant returns the refresh token that renews the access token in use.
+func activeGrant(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if IsCodexUseSIWC(auth) {
+		return authSIWCTokenField(auth, "refresh_token")
+	}
+	return authRefreshToken(auth)
 }

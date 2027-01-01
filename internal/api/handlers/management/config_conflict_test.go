@@ -169,12 +169,30 @@ func TestUploadReportsACredentialThatWasNotShared(t *testing.T) {
 }
 
 // The file names a directory of its own, which a shared store does not use.
-func TestFailedConfigWriteKeepsTheStoresAuthDir(t *testing.T) {
-	h, router := newCommitHandler(t, &committingStore{commitErr: errors.New("bucket unavailable")})
-	h.cfg.AuthDir = "/spool/auths"
-	putJSON(router, "/debug", `{"value":true}`)
-	if h.cfg.AuthDir != "/spool/auths" {
-		t.Fatalf("auth dir = %s, want the one of the store", h.cfg.AuthDir)
+func TestConfigWritesKeepTheAuthDirOfASharedStore(t *testing.T) {
+	const yaml = "config-version: 8\nserver: {port: 8318}\noauth: {auth-dir: /elsewhere}\n"
+	for name, tc := range map[string]struct {
+		store     coreauth.Store
+		url, body string
+		kept      bool
+	}{
+		"failed edit":       {&committingStore{commitErr: errors.New("bucket unavailable")}, "/debug", `{"value":true}`, true},
+		"uploaded file":     {&committingStore{}, "/config.yaml", yaml, true},
+		"uploaded v8 file":  {&committingStore{}, "/v8/config.yaml", yaml, true},
+		"store of this one": {&memoryAuthStore{}, "/config.yaml", yaml, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, router := newCommitHandler(t, tc.store)
+			router.PUT("/v8/config.yaml", h.ConfigV8)
+			h.cfg.AuthDir = "/spool/auths"
+			rec := putJSON(router, tc.url, tc.body)
+			if got := h.cfg.AuthDir; (got == "/spool/auths") != tc.kept {
+				t.Fatalf("auth dir = %s after status %d %s, want the one of the store: %v", got, rec.Code, rec.Body.String(), tc.kept)
+			}
+			if tc.url != "/debug" && h.cfg.Port != 8318 {
+				t.Fatalf("the config was not replaced: status %d %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

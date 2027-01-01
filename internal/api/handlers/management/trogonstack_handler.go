@@ -107,13 +107,21 @@ func (h *Handler) adoptConfigFileLocked() {
 	if h.cfg != nil {
 		// Runtime-only ownership state is never sourced from the file.
 		next.Home = h.cfg.Home
-		// The shared store keeps credentials in a directory of its own, whatever the file says.
-		next.AuthDir = h.cfg.AuthDir
 		if h.cfg.RemoteManagement.SecretKey != next.RemoteManagement.SecretKey {
 			h.authCache.invalidate()
 		}
 	}
+	h.keepStoreAuthDirLocked(next)
 	h.cfg = next
+}
+
+// keepStoreAuthDirLocked puts the auth directory in use into a config read from the file.
+// A shared store keeps credentials in a directory of its own, whatever the file says. It
+// expects the caller to hold h.mu.
+func (h *Handler) keepStoreAuthDirLocked(next *config.Config) {
+	if h.cfg != nil && h.storeIsShared() {
+		next.AuthDir = h.cfg.AuthDir
+	}
 }
 
 // configSaveStatus is 409 for an edit another replica got ahead of, 500 otherwise.

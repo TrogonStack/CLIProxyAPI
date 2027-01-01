@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -113,17 +114,42 @@ func (e *recoveringExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, erro
 }
 
 func TestRecoveredGrantIsRefreshedBeforeItIsUsed(t *testing.T) {
-	ctx := context.Background()
-	manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
-	exec := &recoveringExecutor{countingRefreshExecutor{id: "single-use"}}
-	manager.RegisterExecutor(exec)
-	registered, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "old", "refresh_token": "grant"}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	rejected := &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized}
-	got, ok, err := manager.refreshAfterUnauthorizedForRequest(ctx, registered, rejected, false)
-	if err != nil || !ok || authAccessToken(got) != "new" || exec.refreshCalls.Load() != 2 {
-		t.Fatalf("refresh = token %s, %v, %v after %d refreshes, want a usable token after 2", authAccessToken(got), ok, err, exec.refreshCalls.Load())
+	for name, refresh := range map[string]func(context.Context, *Manager, *Auth) error{
+		"rejected token": func(ctx context.Context, m *Manager, auth *Auth) error {
+			if _, ok, err := m.refreshAfterUnauthorizedForRequest(ctx, auth, rejected, false); err != nil || !ok {
+				return fmt.Errorf("refreshed %v, %w", ok, err)
+			}
+			return nil
+		},
+		"asked by the operator": func(ctx context.Context, m *Manager, _ *Auth) error {
+			_, err := m.ForceRefreshAuth(ctx, "a")
+			return err
+		},
+		"repeated after an outage": func(ctx context.Context, m *Manager, _ *Auth) error {
+			m.StartAutoRefresh(ctx, time.Hour)
+			if m.repeatRefresh("a", "old") {
+				return errors.New("asked to be repeated")
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
+			t.Cleanup(manager.StopAutoRefresh)
+			exec := &recoveringExecutor{countingRefreshExecutor{id: "single-use"}}
+			manager.RegisterExecutor(exec)
+			registered, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "old", "refresh_token": "grant", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := refresh(ctx, manager, registered); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := manager.GetByID("a"); authAccessToken(got) != "new" || exec.refreshCalls.Load() != 2 {
+				t.Fatalf("token %s after %d refreshes, want a usable one after 2", authAccessToken(got), exec.refreshCalls.Load())
+			}
+		})
 	}
 }
