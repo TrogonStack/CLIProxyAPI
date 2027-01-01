@@ -207,7 +207,7 @@ func EnsureSchema(ctx context.Context, meta jetstream.KeyValue) error {
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, jetstream.ErrKeyExists) {
+	if !isRevisionConflict(err) {
 		return fmt.Errorf("failed to record schema marker: %w", err)
 	}
 	entry, err := meta.Get(ctx, SchemaKey)

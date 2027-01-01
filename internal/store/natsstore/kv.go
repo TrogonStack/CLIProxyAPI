@@ -214,8 +214,20 @@ func (k *KV) List(ctx context.Context) ([]Entry, error) {
 	return entries, nil
 }
 
+// isRevisionConflict reports a write that lost to another one. Replicated buckets
+// answer with a different code than single ones, and the client maps the codes to
+// different errors depending on the operation.
+func isRevisionConflict(err error) bool {
+	if errors.Is(err, jetstream.ErrKeyExists) || errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
+		return true
+	}
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) &&
+		(apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence || apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequenceConstant)
+}
+
 func (k *KV) writeError(op, id string, err error) error {
-	if errors.Is(err, jetstream.ErrKeyExists) {
+	if isRevisionConflict(err) {
 		return &ConflictError{Bucket: k.bucket, ID: id}
 	}
 	return fmt.Errorf("failed to %s %s in %s: %w", op, id, k.bucket, err)
