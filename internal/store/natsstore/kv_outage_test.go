@@ -91,3 +91,21 @@ func TestSlowBucketIsNotGivenUp(t *testing.T) {
 		}
 	})
 }
+
+// A caller that left must be told apart from an outage.
+func TestCanceledRequestIsNotReportedAsAnOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		kv := NewKV("b", &silentKeyValue{})
+		kv.connected = func() bool { return false }
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, outage := range []string{"unknown", "known"} {
+			if _, err := kv.Get(canceled, "a"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled read with the outage %s = %v", outage, err)
+			}
+			if _, err := kv.Get(t.Context(), "a"); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("read during the outage = %v", err)
+			}
+		}
+	})
+}

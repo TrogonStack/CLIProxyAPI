@@ -242,3 +242,36 @@ func TestRefreshIsRepeatedSoonAfterALongOutage(t *testing.T) {
 		}
 	})
 }
+
+// A credential uploaded during a refresh has a grant of its own, which the failure of the
+// one before says nothing about.
+func TestReplacedCredentialDoesNotShareTheOldRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
+		exec := &waitingExecutor{countingRefreshExecutor{id: "single-use"}}
+		manager.RegisterExecutor(exec)
+		register := func(generation string) {
+			if _, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "at-" + generation, "refresh_token": "rt-" + generation}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		register("old")
+		var requests sync.WaitGroup
+		refresh := func() {
+			requests.Go(func() {
+				if _, err := manager.ForceRefreshAuth(ctx, "a"); !codex.IsRefreshPreSendError(err) {
+					t.Errorf("refresh during the outage = %v", err)
+				}
+			})
+		}
+		refresh()
+		synctest.Wait()
+		register("new")
+		refresh()
+		requests.Wait()
+		if calls := exec.refreshCalls.Load(); calls != 2 {
+			t.Fatalf("%d refreshes, want one for each credential", calls)
+		}
+	})
+}

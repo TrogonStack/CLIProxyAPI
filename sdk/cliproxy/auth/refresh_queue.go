@@ -50,7 +50,8 @@ type sharedRefreshState struct {
 	// is being repeated in the background, see retryUnsentRefresh. Like the rest it is
 	// guarded by Manager.mu.
 	refreshRetrying map[string]struct{}
-	// refreshShared holds the refreshes requests are waiting for, under the same keys.
+	// refreshShared holds the refreshes requests are waiting for, by credential,
+	// rejected token and grant.
 	refreshShared map[string]*sharedRefresh
 }
 

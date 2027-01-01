@@ -121,7 +121,7 @@ func (k *KV) isQuiet() bool { return time.Now().UnixNano() < k.quietUntil.Load()
 
 func (k *KV) awaitConnection(ctx context.Context) error {
 	for k.connected != nil && !k.connected() {
-		if k.isQuiet() {
+		if ctx.Err() == nil && k.isQuiet() {
 			// Without a connection there is nothing to find out by waiting again.
 			k.quiet()
 			return fmt.Errorf("bucket %s cannot be reached: %w", k.bucket, context.DeadlineExceeded)

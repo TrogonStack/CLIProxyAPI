@@ -143,10 +143,12 @@ func (m *Manager) refreshUsable(ctx context.Context, id, failedAccessToken strin
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := id + "\x00" + failedAccessToken
+	var key string
 	mine := &sharedRefresh{done: make(chan struct{})}
 	for {
 		m.mu.Lock()
+		// The credential may be replaced meanwhile, and a new grant is refreshed on its own.
+		key = id + "\x00" + failedAccessToken + "\x00" + activeGrant(m.auths[id])
 		running := m.refreshShared[key]
 		if running == nil {
 			if m.refreshShared == nil {
