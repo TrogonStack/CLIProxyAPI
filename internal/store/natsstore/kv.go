@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -52,6 +53,15 @@ type Entry struct {
 // connection drops is never answered, so waiting longer only delays the retry.
 const kvOperationTimeout = 5 * time.Second
 
+// After a request went unanswered that long, the next ones do not wait for the same outage
+// again, since callers often queue behind one lock. They give up after kvQuietTimeout, or
+// at once without a connection. Another full wait is due after kvQuietPeriod, so a bucket
+// that only got slow is not given up.
+const (
+	kvQuietTimeout = 500 * time.Millisecond
+	kvQuietPeriod  = 10 * time.Second
+)
+
 // KV wraps a bucket so callers work with identifiers and revisions and never
 // with encoded keys. Every write is a compare-and-swap; there is no blind put.
 type KV struct {
@@ -60,6 +70,9 @@ type KV struct {
 	origin string
 	// connected tells whether requests reach a server now, nil when that is not known.
 	connected func() bool
+	// quietUntil is when the next request gets the full timeout again, in Unix
+	// nanoseconds, zero while the bucket answers.
+	quietUntil atomic.Int64
 	// onWatch observes each watch Follow opens, for tests that drop it.
 	onWatch func(jetstream.KeyWatcher)
 }
@@ -79,8 +92,40 @@ func WithConnection(nc *nats.Conn) KVOption { return func(k *KV) { k.connected =
 // connectionCheck is the pause between looks at a lost connection.
 const connectionCheck = 50 * time.Millisecond
 
+// request prepares one request to the bucket. The caller reports its result to done.
+func (k *KV) request(caller context.Context) (ctx context.Context, done func(error), err error) {
+	timeout := kvOperationTimeout
+	if k.isQuiet() {
+		timeout = kvQuietTimeout
+	}
+	ctx, cancel := context.WithTimeout(caller, timeout)
+	done = func(err error) {
+		defer cancel()
+		switch {
+		case err == nil, errors.Is(err, ErrNotFound), errors.Is(err, ErrConflict):
+			k.quietUntil.Store(0)
+		case timeout == kvOperationTimeout && ctx.Err() != nil && caller.Err() == nil:
+			k.quiet()
+		}
+	}
+	if err := k.awaitConnection(ctx); err != nil {
+		done(err)
+		return nil, nil, err
+	}
+	return ctx, done, nil
+}
+
+func (k *KV) quiet() { k.quietUntil.Store(time.Now().Add(kvQuietPeriod).UnixNano()) }
+
+func (k *KV) isQuiet() bool { return time.Now().UnixNano() < k.quietUntil.Load() }
+
 func (k *KV) awaitConnection(ctx context.Context) error {
 	for k.connected != nil && !k.connected() {
+		if k.isQuiet() {
+			// Without a connection there is nothing to find out by waiting again.
+			k.quiet()
+			return fmt.Errorf("bucket %s cannot be reached: %w", k.bucket, context.DeadlineExceeded)
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("bucket %s cannot be reached: %w", k.bucket, ctx.Err())
@@ -111,12 +156,12 @@ func (k *KV) wrap(value []byte, base uint64) ([]byte, error) {
 }
 
 // Get returns the live value for the identifier, or ErrNotFound.
-func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
-	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
-	defer cancel()
-	if err := k.awaitConnection(ctx); err != nil {
+func (k *KV) Get(ctx context.Context, id string) (_ Entry, err error) {
+	ctx, done, err := k.request(ctx)
+	if err != nil {
 		return Entry{}, err
 	}
+	defer func() { done(err) }()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return Entry{}, err
@@ -132,12 +177,12 @@ func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
 }
 
 // Create writes a value only if the key has no live value.
-func (k *KV) Create(ctx context.Context, id string, value []byte) (uint64, error) {
-	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
-	defer cancel()
-	if err := k.awaitConnection(ctx); err != nil {
+func (k *KV) Create(ctx context.Context, id string, value []byte) (_ uint64, err error) {
+	ctx, done, err := k.request(ctx)
+	if err != nil {
 		return 0, err
 	}
+	defer func() { done(err) }()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -157,7 +202,12 @@ func (k *KV) Create(ctx context.Context, id string, value []byte) (uint64, error
 // server removes it after ttl. The expiry is fixed at creation: an Update drops
 // it, so a key that must expire again is deleted and created anew. It needs a
 // bucket with a marker TTL.
-func (k *KV) CreateWithTTL(ctx context.Context, id string, value []byte, ttl time.Duration) (uint64, error) {
+func (k *KV) CreateWithTTL(ctx context.Context, id string, value []byte, ttl time.Duration) (_ uint64, err error) {
+	ctx, done, err := k.request(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { done(err) }()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -182,12 +232,12 @@ func (k *KV) CreateOnce(ctx context.Context, id string, value []byte) (uint64, e
 }
 
 // Update writes a value only if the key is still at the expected revision.
-func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint64) (uint64, error) {
-	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
-	defer cancel()
-	if err := k.awaitConnection(ctx); err != nil {
+func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint64) (_ uint64, err error) {
+	ctx, done, err := k.request(ctx)
+	if err != nil {
 		return 0, err
 	}
+	defer func() { done(err) }()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -204,12 +254,12 @@ func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint6
 }
 
 // Delete removes the key only if it is still at the expected revision.
-func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
-	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
-	defer cancel()
-	if err := k.awaitConnection(ctx); err != nil {
+func (k *KV) Delete(ctx context.Context, id string, expected uint64) (err error) {
+	ctx, done, err := k.request(ctx)
+	if err != nil {
 		return err
 	}
+	defer func() { done(err) }()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return err
@@ -221,12 +271,12 @@ func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
 }
 
 // deletedAt returns the revision of the delete marker a missing key has, or zero.
-func (k *KV) deletedAt(ctx context.Context, id string) (uint64, error) {
-	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
-	defer cancel()
-	if err := k.awaitConnection(ctx); err != nil {
+func (k *KV) deletedAt(ctx context.Context, id string) (_ uint64, err error) {
+	ctx, done, err := k.request(ctx)
+	if err != nil {
 		return 0, err
 	}
+	defer func() { done(err) }()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err

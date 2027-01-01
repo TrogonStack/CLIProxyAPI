@@ -10,11 +10,13 @@ import (
 )
 
 // unsentRefreshPause is the first pause before an unsent refresh is repeated, and
-// unsentRefreshPauseMax the longest. It is given up after unsentRefreshLimit.
+// unsentRefreshPauseMax the longest. That one stays short, since the credential is out of
+// use until then and an attempt costs the provider nothing. It is given up after
+// unsentRefreshLimit.
 var unsentRefreshPause = 2 * time.Second
 
 const (
-	unsentRefreshPauseMax = 30 * time.Second
+	unsentRefreshPauseMax = 4 * time.Second
 	unsentRefreshLimit    = 30 * time.Minute
 )
 
@@ -128,10 +130,60 @@ func (m *Manager) repeatRefresh(id, failedAccessToken string) bool {
 	return codex.IsRefreshPreSendError(err)
 }
 
-// refreshUsable refreshes a credential that is needed right away. The refresh may
+// sharedRefresh is a refresh other callers wait for. unsent is set before done is closed.
+type sharedRefresh struct {
+	done   chan struct{}
+	unsent error
+}
+
+// refreshUsable refreshes a credential that is needed right away. Callers waiting for the
+// same refresh share a failure to send it: the journal is out of reach for all of them, and
+// finding that out again takes each a timeout, one after another.
+func (m *Manager) refreshUsable(ctx context.Context, id, failedAccessToken string) (*Auth, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := id + "\x00" + failedAccessToken
+	mine := &sharedRefresh{done: make(chan struct{})}
+	for {
+		m.mu.Lock()
+		running := m.refreshShared[key]
+		if running == nil {
+			if m.refreshShared == nil {
+				m.refreshShared = make(map[string]*sharedRefresh)
+			}
+			m.refreshShared[key] = mine
+			m.mu.Unlock()
+			break
+		}
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-running.done:
+		}
+		if running.unsent != nil {
+			return nil, running.unsent
+		}
+	}
+	defer func() {
+		m.mu.Lock()
+		delete(m.refreshShared, key)
+		m.mu.Unlock()
+		close(mine.done)
+	}()
+	refreshed, err := m.refreshUntilUsable(ctx, id, failedAccessToken)
+	// A caller that left fails without the journal being at fault.
+	if codex.IsRefreshPreSendError(err) && ctx.Err() == nil {
+		mine.unsent = err
+	}
+	return refreshed, err
+}
+
+// refreshUntilUsable refreshes a credential, twice if it has to. The refresh may
 // find a grant that somebody else obtained and never used, with an access token that has
 // expired since. That grant is stored by then, and refreshed again to get a usable token.
-func (m *Manager) refreshUsable(ctx context.Context, id, failedAccessToken string) (*Auth, error) {
+func (m *Manager) refreshUntilUsable(ctx context.Context, id, failedAccessToken string) (*Auth, error) {
 	m.mu.RLock()
 	before := activeGrant(m.auths[id])
 	m.mu.RUnlock()
