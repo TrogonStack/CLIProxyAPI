@@ -47,6 +47,10 @@ type Entry struct {
 	Base uint64
 }
 
+// kvOperationTimeout bounds one request to the bucket. A request lost while the
+// connection drops is never answered, so waiting longer only delays the retry.
+const kvOperationTimeout = 5 * time.Second
+
 // KV wraps a bucket so callers work with identifiers and revisions and never
 // with encoded keys. Every write is a compare-and-swap; there is no blind put.
 type KV struct {
@@ -87,6 +91,8 @@ func (k *KV) wrap(value []byte, base uint64) ([]byte, error) {
 
 // Get returns the live value for the identifier, or ErrNotFound.
 func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return Entry{}, err
@@ -103,6 +109,8 @@ func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
 
 // Create writes a value only if the key has no live value.
 func (k *KV) Create(ctx context.Context, id string, value []byte) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -148,6 +156,8 @@ func (k *KV) CreateOnce(ctx context.Context, id string, value []byte) (uint64, e
 
 // Update writes a value only if the key is still at the expected revision.
 func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint64) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -165,6 +175,8 @@ func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint6
 
 // Delete removes the key only if it is still at the expected revision.
 func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
 	key, err := EncodeKey(id)
 	if err != nil {
 		return err

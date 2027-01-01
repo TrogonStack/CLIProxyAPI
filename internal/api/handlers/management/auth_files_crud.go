@@ -317,6 +317,9 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	if err := h.upsertAuthRecord(ctx, auth); err != nil {
 		return err
 	}
+	if err := h.persistUploadedAuth(ctx, dst); err != nil {
+		return err
+	}
 	if h.postAuthPersistHook != nil {
 		if errHook := h.postAuthPersistHook(ctx, auth); errHook != nil {
 			return fmt.Errorf("post-auth persist hook failed: %w", errHook)
@@ -1008,7 +1011,7 @@ func (h *Handler) reconcileV8UploadedAuths(ctx context.Context, dst string, auth
 			}
 		}
 	}
-	return nil
+	return h.persistUploadedAuth(ctx, dst)
 }
 
 func (h *Handler) reconcileRemovedV8SourceAuths(ctx context.Context, targetPath, resolvedTargetPath, fallbackID string) {

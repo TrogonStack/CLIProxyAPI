@@ -42,11 +42,17 @@ func (s *AuthStore) applyChange(change Change) error {
 		s.noteRevision(change.ID, change.Revision)
 		delete(s.revisions, change.ID)
 		s.deleted[change.ID] = struct{}{}
+		delete(s.unsaved, change.ID)
 		return removeSpoolFile(path)
 	}
 	// The spool already holds what this replica wrote, and may hold a newer
 	// local edit that rewriting it would lose.
 	own := change.Origin != "" && change.Origin == s.kv.Origin()
+	if _, held := s.unsaved[change.ID]; held && !own {
+		// The spool holds newer tokens that are not stored yet. Storing them takes
+		// this change into account.
+		return nil
+	}
 	if !own {
 		if err := writeSpoolFile(path, change.Value); err != nil {
 			return err

@@ -31,5 +31,14 @@ func (m *Manager) guardSharedRefresh(ctx context.Context, store Store, auth *Aut
 	// replica holds the lease; the grant is reusable, so it only costs a call.
 	needed := isForceRefreshContext(ctx) || failedAccessToken != "" || !isBackgroundRefreshContext(ctx)
 	release, held = acquireRefreshLease(ctx, store, auth, exec, needed)
+	if _, shared := store.(SharedRefreshJournal); shared && !held {
+		// A shutdown between the provider's answer and the save would lose the
+		// new grant, so it waits for refreshes requests started too.
+		m.mu.Lock()
+		tracked := m.trackAutoRefreshLocked()
+		m.mu.Unlock()
+		releaseLease := release
+		release = func() { releaseLease(); tracked() }
+	}
 	return ctx, release, held, nil
 }

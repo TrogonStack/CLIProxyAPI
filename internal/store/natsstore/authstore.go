@@ -43,6 +43,9 @@ type AuthStore struct {
 	// deleted holds credentials seen deleted, which only an intentional
 	// creation or another writer brings back.
 	deleted map[string]struct{}
+	// unsaved holds credentials whose save failed because the bucket could not be
+	// reached. They may be the only copy of freshly rotated tokens.
+	unsaved map[string]unsavedAuth
 }
 
 // maxReplacedTokens bounds the replaced payloads remembered per credential. A
@@ -52,6 +55,24 @@ const maxReplacedTokens = 16
 type tokenHistory struct {
 	current  string
 	replaced []string
+	// parents maps tokens that are not stored yet to the ones they were refreshed
+	// from, so a later save can prove it builds on what is stored.
+	parents map[string]string
+}
+
+// builtOn reports whether the tokens from are, or were refreshed from, the stored ones.
+func (h *tokenHistory) builtOn(from, stored string) bool {
+	for range maxReplacedTokens {
+		if from == stored {
+			return true
+		}
+		parent, ok := h.parents[from]
+		if !ok {
+			return false
+		}
+		from = parent
+	}
+	return false
 }
 
 // NewAuthStore creates a store over the auth bucket that renders files under authDir.
@@ -70,13 +91,16 @@ func NewAuthStore(kv *KV, authDir string) (*AuthStore, error) {
 		floor:     make(map[string]uint64),
 		tokens:    make(map[string]*tokenHistory),
 		deleted:   make(map[string]struct{}),
+		unsaved:   make(map[string]unsavedAuth),
 	}, nil
 }
 
 // AuthDir returns the directory credential files are rendered into.
 func (s *AuthStore) AuthDir() string { return s.authDir }
 
-// Snapshot reads every credential and remembers its revision for later saves.
+// Snapshot reads every credential and remembers its revision for later saves. The
+// caller must write what it returns to the spool, since a watched change up to these
+// revisions counts as applied. Listing alone must not use it.
 func (s *AuthStore) Snapshot(ctx context.Context) ([]Entry, error) {
 	entries, err := s.kv.List(ctx)
 	if err != nil {
@@ -95,7 +119,7 @@ func (s *AuthStore) Snapshot(ctx context.Context) ([]Entry, error) {
 
 // List returns every stored credential.
 func (s *AuthStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) {
-	entries, err := s.Snapshot(ctx)
+	entries, err := s.kv.List(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +176,9 @@ func (s *AuthStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) {
 // Save renders the credential file and stores it with a revision check. When
 // another writer got there first, the remote value is reloaded, its
 // user-configured fields are merged into the credential and the save repeats.
+// A refresh of credentials that were replaced meanwhile, by an upload or a sign-in,
+// is dropped in favor of those. While the bucket is unreachable the credential is
+// kept and stored later, and the error is still returned.
 // A credential still holding tokens that were since replaced takes the current
 // ones, and one that was deleted stays deleted, unless ctx marks a replacement.
 func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, error) {
@@ -189,13 +216,17 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 	replacement := cliproxyauth.IsCredentialReplacement(ctx)
 	if _, gone := s.deleted[id]; gone && !replacement {
 		log.Warnf("nats store: auth %s was deleted, dropping the update", id)
-		return "", nil
+		return "", s.dropSpoolFile(path)
+	}
+	base := ""
+	if from := cliproxyauth.RefreshedFrom(ctx); from != nil && !replacement {
+		base = tokenDigest(from.Metadata)
 	}
 
 	// Rendering consumes these, so a repeated attempt restores them.
 	storage, patch := auth.Storage, auth.CodexRefreshPatch
 	for attempt := 0; attempt < maxSaveAttempts; attempt++ {
-		if !replacement && s.holdsReplacedTokens(id, auth) {
+		if !replacement && (s.holdsReplacedTokens(id, auth) || s.refreshedFromReplaced(id, base, auth)) {
 			current, err := s.kv.Get(ctx, id)
 			if err != nil && !errors.Is(err, ErrNotFound) {
 				return "", err
@@ -222,13 +253,12 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 			rev, err = s.kv.Update(ctx, id, data, expected)
 		}
 		if err == nil {
-			s.revisions[id] = rev
-			s.noteRevision(id, rev)
-			s.noteStored(id, data)
+			s.stored(id, rev, data)
 			s.finishSave(auth, path)
 			return path, nil
 		}
 		if !errors.Is(err, ErrConflict) {
+			s.keepUnsaved(id, data, replacement)
 			return "", err
 		}
 
@@ -239,9 +269,10 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 			s.deleted[id] = struct{}{}
 			if !replacement {
 				log.Warnf("nats store: auth %s was removed by another writer, dropping the update", id)
-				return "", nil
+				return "", s.dropSpoolFile(path)
 			}
 		case err != nil:
+			s.keepUnsaved(id, data, replacement)
 			return "", err
 		default:
 			s.revisions[id] = current.Revision
@@ -272,6 +303,10 @@ func (s *AuthStore) adoptRemote(path string, remote []byte, auth *cliproxyauth.A
 // noteStored records the value the bucket now holds. It expects s.mu to be held.
 func (s *AuthStore) noteStored(id string, value []byte) {
 	delete(s.deleted, id)
+	s.noteTokens(id, value)
+}
+
+func (s *AuthStore) noteTokens(id string, value []byte) {
 	var metadata map[string]any
 	if json.Unmarshal(value, &metadata) != nil {
 		return
@@ -293,6 +328,32 @@ func (s *AuthStore) noteStored(id string, value []byte) {
 		}
 	}
 	history.current = digest
+	history.parents = nil
+}
+
+// refreshedFromReplaced reports whether the credential was refreshed from tokens
+// other than the stored ones, which means someone stored different credentials while
+// the refresh ran. The refreshed tokens are remembered either way: as built on base
+// when they are about to be stored, and as replaced when they are given up. Codex
+// makes this check itself when it stages its file. It expects s.mu to be held.
+func (s *AuthStore) refreshedFromReplaced(id, base string, auth *cliproxyauth.Auth) bool {
+	history := s.tokens[id]
+	digest := tokenDigest(auth.Metadata)
+	if history == nil || history.current == "" || base == "" || digest == "" || digest == history.current || auth.CodexRefreshPatch != nil {
+		return false
+	}
+	if history.builtOn(base, history.current) {
+		if history.parents == nil {
+			history.parents = make(map[string]string)
+		}
+		if digest != base {
+			history.parents[digest] = base
+		}
+		return false
+	}
+	log.Warnf("nats store: auth %s was replaced while it was refreshed, keeping the stored credentials", id)
+	history.replaced = append(history.replaced, digest)
+	return true
 }
 
 // holdsReplacedTokens reports whether the credential carries tokens that were
@@ -349,6 +410,15 @@ func adoptTokens(auth *cliproxyauth.Auth, stored []byte) error {
 	auth.Metadata = merged
 	// The storage object would write the replaced tokens again.
 	auth.Storage = nil
+	return nil
+}
+
+// dropSpoolFile removes the file of a credential that no longer exists. Left behind,
+// the file watcher would take it for a new one.
+func (s *AuthStore) dropSpoolFile(path string) error {
+	if err := removeSpoolFile(path); err != nil {
+		return fmt.Errorf("nats store: remove the file of a deleted credential: %w", err)
+	}
 	return nil
 }
 
@@ -441,6 +511,7 @@ func (s *AuthStore) Delete(ctx context.Context, id string) error {
 		if errors.Is(err, ErrNotFound) {
 			delete(s.revisions, relID)
 			s.deleted[relID] = struct{}{}
+			delete(s.unsaved, relID)
 			return nil
 		}
 		if err != nil {
@@ -450,6 +521,7 @@ func (s *AuthStore) Delete(ctx context.Context, id string) error {
 		if err == nil {
 			delete(s.revisions, relID)
 			s.deleted[relID] = struct{}{}
+			delete(s.unsaved, relID)
 			return nil
 		}
 		if !errors.Is(err, ErrConflict) {
@@ -550,40 +622,69 @@ func labelFor(metadata map[string]any) string {
 func (s *AuthStore) PutFile(ctx context.Context, id string, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	expected := s.revisions[id]
-	current, err := s.kv.Get(ctx, id)
-	switch {
-	case errors.Is(err, ErrNotFound):
-		if expected != 0 {
+	replacement := cliproxyauth.IsCredentialReplacement(ctx)
+	if !replacement {
+		// The file may have been read, or written, before this replica learned that
+		// the credential is gone or its tokens were replaced.
+		if _, gone := s.deleted[id]; gone {
 			return &ConflictError{Bucket: s.kv.bucket, ID: id}
 		}
-		rev, err := s.kv.Create(ctx, id, data)
-		if err != nil {
+		if s.fileHoldsReplacedTokens(id, data) {
+			return &ConflictError{Bucket: s.kv.bucket, ID: id}
+		}
+	}
+
+	for attempt := 0; attempt < maxSaveAttempts; attempt++ {
+		expected := s.revisions[id]
+		current, err := s.kv.Get(ctx, id)
+		missing := errors.Is(err, ErrNotFound)
+		switch {
+		case missing:
+			if expected != 0 && !replacement {
+				return &ConflictError{Bucket: s.kv.bucket, ID: id}
+			}
+		case err != nil:
+			return err
+		case sameJSON(current.Value, data):
+			s.stored(id, current.Revision, data)
+			return nil
+		case current.Revision != expected && !replacement:
+			return &ConflictError{Bucket: s.kv.bucket, ID: id}
+		}
+		var rev uint64
+		if missing {
+			rev, err = s.kv.Create(ctx, id, data)
+		} else {
+			rev, err = s.kv.Update(ctx, id, data, current.Revision)
+		}
+		if err == nil {
+			s.stored(id, rev, data)
+			return nil
+		}
+		// An upload wins over whatever was written in between.
+		if !replacement || !errors.Is(err, ErrConflict) {
 			return err
 		}
-		s.revisions[id] = rev
-		s.noteRevision(id, rev)
-		s.noteStored(id, data)
-		return nil
-	case err != nil:
-		return err
-	case sameJSON(current.Value, data):
-		s.revisions[id] = current.Revision
-		s.noteRevision(id, current.Revision)
-		s.noteStored(id, data)
-		return nil
-	case current.Revision != expected:
-		return &ConflictError{Bucket: s.kv.bucket, ID: id}
 	}
-	rev, err := s.kv.Update(ctx, id, data, expected)
-	if err != nil {
-		return err
-	}
+	return &ConflictError{Bucket: s.kv.bucket, ID: id}
+}
+
+// stored records that the bucket holds data at rev. It expects s.mu to be held.
+func (s *AuthStore) stored(id string, rev uint64, data []byte) {
 	s.revisions[id] = rev
 	s.noteRevision(id, rev)
 	s.noteStored(id, data)
-	return nil
+	delete(s.unsaved, id)
+}
+
+func (s *AuthStore) fileHoldsReplacedTokens(id string, data []byte) bool {
+	history := s.tokens[id]
+	var metadata map[string]any
+	if history == nil || json.Unmarshal(data, &metadata) != nil {
+		return false
+	}
+	digest := tokenDigest(metadata)
+	return digest != "" && slices.Contains(history.replaced, digest)
 }
 
 // noteRevision raises the ordering floor. It expects s.mu to be held.

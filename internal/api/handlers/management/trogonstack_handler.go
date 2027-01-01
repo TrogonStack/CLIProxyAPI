@@ -59,10 +59,27 @@ func (h *Handler) saveConfigLocked(c *gin.Context) error {
 		h.savedConfigHash = saved
 		return nil
 	}
-	if errors.Is(err, coreauth.ErrStoreConflict) {
-		h.adoptConfigFileLocked()
-	}
+	h.adoptConfigFileLocked()
 	return err
+}
+
+// persistUploadedAuth stores an uploaded credential file in a shared backend. Without
+// that the upload exists on this replica only and is gone after a restart, so the
+// caller must hear about it. Other stores keep persisting in the background.
+func (h *Handler) persistUploadedAuth(ctx context.Context, path string) error {
+	if _, shared := h.tokenStore.(configEditor); !shared {
+		return nil
+	}
+	persister, ok := h.tokenStore.(interface {
+		PersistAuthFiles(context.Context, string, ...string) error
+	})
+	if !ok {
+		return nil
+	}
+	if err := persister.PersistAuthFiles(ctx, "upload", path); err != nil {
+		return fmt.Errorf("the credential was not stored for the other replicas: %w", err)
+	}
+	return nil
 }
 
 func (h *Handler) configFileHash() string {

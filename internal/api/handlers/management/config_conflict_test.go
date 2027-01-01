@@ -20,7 +20,9 @@ import (
 type committingStore struct {
 	memoryAuthStore
 	commitErr error
-	commits   int
+	// persistErr is what storing an uploaded credential answers.
+	persistErr error
+	commits    int
 }
 
 func (s *committingStore) EditConfig(_ context.Context, write func() error) error {
@@ -143,5 +145,25 @@ func TestPluginChangesReportASharedStoreConflict(t *testing.T) {
 	}
 	if store.commits != 2 {
 		t.Fatalf("commits = %d, want 2", store.commits)
+	}
+}
+
+func (s *committingStore) PersistAuthFiles(context.Context, string, ...string) error {
+	return s.persistErr
+}
+
+func TestUploadReportsACredentialThatWasNotShared(t *testing.T) {
+	store := &committingStore{persistErr: errors.New("bucket unavailable")}
+	h, router := newCommitHandler(t, store)
+	h.cfg.AuthDir = t.TempDir()
+	h.authManager = coreauth.NewManager(nil, nil, nil)
+	router.PUT("/auth-files", h.UploadAuthFile)
+	body := `{"type":"xai","email":"someone@example.com","access_token":"at","refresh_token":"rt"}`
+	if rec := putJSON(router, "/auth-files?name=someone.json", body); rec.Code < 500 {
+		t.Fatalf("status = %d, want the failure reported, body=%s", rec.Code, rec.Body.String())
+	}
+	store.persistErr = nil
+	if rec := putJSON(router, "/auth-files?name=someone.json", body); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body=%s", rec.Code, rec.Body.String())
 	}
 }

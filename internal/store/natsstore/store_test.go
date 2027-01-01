@@ -472,3 +472,29 @@ func TestStoreEditConfigReportsConflictAndAdoptsWinner(t *testing.T) {
 		t.Fatalf("stored config = %q, %v", data, err)
 	}
 }
+
+func TestStoreUndoesAConfigEditThatWasNotStored(t *testing.T) {
+	f := newStoreFixture(t)
+	ctx := testContext(t)
+	store := f.open()
+	if err := store.Bootstrap(ctx, f.example); err != nil {
+		t.Fatal(err)
+	}
+	before := readFile(t, store.ConfigPath())
+	flaky := &flakyKeyValue{KeyValue: store.config.kv.kv}
+	flaky.failures.Store(1)
+	store.config.kv.kv = flaky
+	edit := func() error { return os.WriteFile(store.ConfigPath(), []byte(configText(t, 9000)), 0o600) }
+	if err := store.EditConfig(ctx, edit); err == nil || errors.Is(err, ErrConflict) {
+		t.Fatalf("edit during an outage = %v, want a failure", err)
+	}
+	if got := readFile(t, store.ConfigPath()); got != before {
+		t.Fatalf("the edit stayed in effect on this replica: %q", got)
+	}
+	if err := store.EditConfig(ctx, edit); err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := f.open().config.Read(ctx); err != nil || string(data) != configText(t, 9000) {
+		t.Fatalf("stored config = %q, %v", data, err)
+	}
+}

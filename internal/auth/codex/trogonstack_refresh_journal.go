@@ -107,7 +107,7 @@ func JournalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 		}
 		if len(receipt) == 0 {
 			if haveLatest {
-				return usableRefreshReceipt(latest, latestExpires)
+				return unspentRefreshReceipt(latest)
 			}
 			return zero, &RefreshPreSendError{Stage: "claim-released"}
 		}
@@ -154,6 +154,12 @@ func JournalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 	}
 	return zero, &RefreshOutcomeUnknownError{Stage: "receipt-chain-limit"}
 }
+
+// unspentRefreshReceipt returns the last receipt of a chain whose new grant nobody
+// has sent yet. Its access token may have expired, for example when the process that
+// refreshed died before saving the credential, but its grant is good: once the caller
+// stores it, the next refresh uses it. Refusing it would strand a working sign-in.
+func unspentRefreshReceipt[T any](value T) (T, error) { return value, nil }
 
 // RefreshStatusError is a token endpoint answer other than success. It reads as
 // its cause and carries the status, which tells a declined refresh from a lost one.

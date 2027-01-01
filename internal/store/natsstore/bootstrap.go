@@ -61,6 +61,43 @@ func (b *Bootstrapped) Bucket(settings StoreSettings, purpose string) jetstream.
 // Bootstrap probes the server, ensures every bucket and the refresh queue, and
 // records the schema marker. It is idempotent and safe for many replicas to run concurrently.
 func Bootstrap(ctx context.Context, nc *nats.Conn, settings StoreSettings) (*Bootstrapped, error) {
+	for waiting := false; ; waiting = true {
+		attempt, cancel := context.WithTimeout(ctx, bootstrapAttemptTimeout)
+		boot, err := bootstrapOnce(attempt, nc, settings)
+		cancel()
+		if err == nil || ctx.Err() != nil || !isClusterNotReady(err) {
+			return boot, err
+		}
+		if !waiting {
+			log.WithError(err).Warn("nats store: JetStream is not ready, waiting for it")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(bootstrapRetryDelay):
+		}
+	}
+}
+
+const (
+	// bootstrapAttemptTimeout bounds one attempt. A cluster electing a leader drops
+	// requests instead of refusing them, so each attempt starts over.
+	bootstrapAttemptTimeout = 10 * time.Second
+	bootstrapRetryDelay     = time.Second
+)
+
+// isClusterNotReady reports an error that goes away once the cluster has elected
+// its leaders, as opposed to a wrong setup that waiting does not fix.
+func isClusterNotReady(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, nats.ErrTimeout) || errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrNoStreamResponse) {
+		return true
+	}
+	var apiErr *jetstream.APIError
+	// 10005 is "no suitable peers for placement", seen until enough nodes joined.
+	return errors.As(err, &apiErr) && (apiErr.Code == 503 || apiErr.ErrorCode == 10005)
+}
+
+func bootstrapOnce(ctx context.Context, nc *nats.Conn, settings StoreSettings) (*Bootstrapped, error) {
 	if err := settings.Validate(); err != nil {
 		return nil, err
 	}

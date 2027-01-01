@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 
@@ -19,6 +20,9 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
+
+// closeFlushTimeout bounds how long closing waits to store what an outage held back.
+const closeFlushTimeout = 5 * time.Second
 
 // configSyncAttempts bounds how often a bootstrap retries a config race.
 const configSyncAttempts = 5
@@ -118,7 +122,11 @@ func (s *Store) StartSync(ctx context.Context) {
 	done := make(chan struct{})
 	s.done = done
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		s.auth.retryUnsaved(ctx)
+	}()
 	go func() {
 		defer wg.Done()
 		s.auth.kv.Follow(ctx, s.auth.applyEvent)
@@ -149,7 +157,9 @@ func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.journal.flush(closeFlushTimeout)
 	s.stopSync()
+	s.auth.flushUnsaved(closeFlushTimeout)
 	if s.nc != nil {
 		s.nc.Close()
 	}
@@ -334,14 +344,25 @@ func (s *Store) PersistConfig(ctx context.Context) error {
 func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
+	before, errBefore := os.ReadFile(s.configPath)
 	if err := write(); err != nil {
 		return err
 	}
+	stored := false
+	defer func() {
+		// An edit that was not stored must not stay in effect on this replica only.
+		if !stored && errBefore == nil {
+			if err := writeFileAtomic(s.configPath, before); err != nil {
+				log.WithError(err).Warn("nats store: failed to undo a config edit that was not stored")
+			}
+		}
+	}()
 	data, err := os.ReadFile(s.configPath)
 	if err != nil {
 		return fmt.Errorf("nats store: read config file: %w", err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
+		stored = true
 		return nil
 	}
 	// Store what the startup rewrites make of the file, so a hand edit cannot
@@ -351,16 +372,19 @@ func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 		return fmt.Errorf("nats store: prepare config: %w", err)
 	}
 	if data == nil {
+		stored = true
 		return nil
 	}
 	s.mu.Lock()
 	unchanged := bytes.Equal(s.configData, []byte(normalizeLineEndings(string(data))))
 	s.mu.Unlock()
 	if unchanged {
+		stored = true
 		return nil
 	}
 	_, err = s.config.Write(ctx, data)
 	if err == nil {
+		stored = true
 		s.rememberConfig(data)
 		return nil
 	}
@@ -374,6 +398,7 @@ func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 	if errWrite := s.writeConfigFile(remote); errWrite != nil {
 		return errWrite
 	}
+	stored = true
 	return err
 }
 
