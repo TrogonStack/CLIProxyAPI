@@ -24,6 +24,12 @@ type configEditor interface {
 // has replaced since it was loaded.
 var errConfigSynced = fmt.Errorf("the config changed since it was loaded: %w", coreauth.ErrStoreConflict)
 
+// storeIsShared reports whether the token store is shared between replicas.
+func (h *Handler) storeIsShared() bool {
+	_, shared := h.tokenStore.(configEditor)
+	return shared
+}
+
 // editConfigFile runs write, which changes the config file, and in a shared
 // backend also stores the result before returning.
 func (h *Handler) editConfigFile(ctx context.Context, write func() error) error {
@@ -41,7 +47,7 @@ func (h *Handler) saveConfigLocked(c *gin.Context) error {
 	save := func() error {
 		return config.SaveConfigPreserveComments(h.configFilePath, h.cfg, c.GetBool(ConfigV8ContextKey))
 	}
-	if _, shared := h.tokenStore.(configEditor); !shared {
+	if !h.storeIsShared() {
 		return save()
 	}
 	var saved string
@@ -67,7 +73,7 @@ func (h *Handler) saveConfigLocked(c *gin.Context) error {
 // that the upload exists on this replica only and is gone after a restart, so the
 // caller must hear about it. Other stores keep persisting in the background.
 func (h *Handler) persistUploadedAuth(ctx context.Context, path string) error {
-	if _, shared := h.tokenStore.(configEditor); !shared {
+	if !h.storeIsShared() {
 		return nil
 	}
 	persister, ok := h.tokenStore.(interface {
@@ -101,6 +107,8 @@ func (h *Handler) adoptConfigFileLocked() {
 	if h.cfg != nil {
 		// Runtime-only ownership state is never sourced from the file.
 		next.Home = h.cfg.Home
+		// The shared store keeps credentials in a directory of its own, whatever the file says.
+		next.AuthDir = h.cfg.AuthDir
 		if h.cfg.RemoteManagement.SecretKey != next.RemoteManagement.SecretKey {
 			h.authCache.invalidate()
 		}

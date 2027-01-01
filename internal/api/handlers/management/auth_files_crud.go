@@ -1002,6 +1002,9 @@ func (h *Handler) reconcileV8UploadedAuths(ctx context.Context, dst string, auth
 			h.removeAuthAndUnregister(skipPersistCtx, existing.ID)
 		}
 	}
+	if h.storeIsShared() {
+		return h.persistUploadedAuth(ctx, dst)
+	}
 	if store := h.tokenStoreWithBaseDir(); store != nil {
 		if persister, ok := store.(interface {
 			PersistAuthFiles(context.Context, string, ...string) error
@@ -1011,7 +1014,7 @@ func (h *Handler) reconcileV8UploadedAuths(ctx context.Context, dst string, auth
 			}
 		}
 	}
-	return h.persistUploadedAuth(ctx, dst)
+	return nil
 }
 
 func (h *Handler) reconcileRemovedV8SourceAuths(ctx context.Context, targetPath, resolvedTargetPath, fallbackID string) {

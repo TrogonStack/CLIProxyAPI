@@ -72,11 +72,23 @@ func (l *leaderKV) Create(ctx context.Context, key string, value []byte, opts ..
 	if !isRevisionConflict(err) {
 		return revision, err
 	}
+	err = keyExists(err)
 	entry, errLast := l.last(ctx, key)
 	if errLast != nil || entry.op == jetstream.KeyValuePut {
 		return 0, err
 	}
-	return l.Update(ctx, key, value, entry.Revision())
+	if revision, err = l.Update(ctx, key, value, entry.Revision()); isRevisionConflict(err) {
+		err = keyExists(err)
+	}
+	return revision, err
+}
+
+// keyExists reports a refused create as the client does, whichever code the server used.
+func keyExists(err error) error {
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", jetstream.ErrKeyExists, err)
 }
 
 type leaderEntry struct {

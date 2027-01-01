@@ -104,3 +104,22 @@ func TestOutcomesAreRecordedWithoutReadingTheClaim(t *testing.T) {
 		t.Fatalf("claim of a released grant = %v, %v", claimed, err)
 	}
 }
+
+func TestRefusedCreateSaysTheKeyExists(t *testing.T) {
+	for _, code := range []jetstream.ErrorCode{jetstream.JSErrCodeStreamWrongLastSequence, jetstream.JSErrCodeStreamWrongLastSequenceConstant} {
+		if err := keyExists(&jetstream.APIError{ErrorCode: code}); !errors.Is(err, jetstream.ErrKeyExists) || !isRevisionConflict(err) {
+			t.Errorf("code %d = %v, want a key that exists", code, err)
+		}
+	}
+}
+
+func TestSettlingAnOldClaimKeepsTheNewOne(t *testing.T) {
+	journal := NewRefreshJournal(nil)
+	journal.won("grant", []byte("old"), 1)
+	old, _ := journal.heldClaim("grant")
+	journal.won("grant", []byte("new"), 3)
+	journal.settled("grant", old)
+	if claim, ok := journal.heldClaim("grant"); !ok || claim.revision != 3 {
+		t.Fatalf("held claim = %+v, %v, want the new one", claim, ok)
+	}
+}

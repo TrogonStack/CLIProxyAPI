@@ -3,8 +3,10 @@ package natsstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,7 +40,9 @@ func TestHeldSignInSurvivesARefreshOfTheOldTokens(t *testing.T) {
 	}
 	// A refresh of the old tokens was running and ends while the sign-in is held.
 	result := tokens(id, "2")
-	_, _ = store.Save(refreshed(ctx, tokens(id, "1")), result)
+	if _, err := store.Save(refreshed(ctx, tokens(id, "1")), result); err == nil {
+		t.Fatal("the sign-in is not stored yet, which was not reported")
+	}
 	if got := result.Metadata["refresh_token"]; got != "rt-signin" {
 		t.Fatalf("the replica goes on with %v, want the sign-in", got)
 	}
@@ -385,8 +389,7 @@ func TestAnEarlierFileNeverReplacesARotation(t *testing.T) {
 			if err := store.PutFile(ctx, id, entry.Value); !errors.Is(err, ErrConflict) {
 				t.Fatalf("earlier file = %v, want a conflict", err)
 			}
-			for !store.storeAllHeld(ctx) {
-			}
+			waitFor(t, "the rotation to be stored", func() bool { return store.storeAllHeld(ctx) })
 			if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-2" {
 				t.Fatalf("stored grant = %v, want the rotated one", got)
 			}
@@ -677,7 +680,9 @@ func TestHeldRotationKeepsAnotherGrantRotatedElsewhere(t *testing.T) {
 			const id = "partitions.json"
 			mustSave(t, stores[0], codexAuth(id, "1", "1"), false)
 			store, _ := unreachable(t, kv, 1)
-			if _, err := store.Save(ctx, codexAuth(id, tc.mine[0], tc.mine[1])); err == nil {
+			mine := codexAuth(id, tc.mine[0], tc.mine[1])
+			mine.Disabled = true
+			if _, err := store.Save(ctx, mine); err == nil {
 				t.Fatal("the failed save was not reported")
 			}
 			mustSave(t, stores[0], codexAuth(id, tc.theirs[0], tc.theirs[1]), false)
@@ -688,6 +693,9 @@ func TestHeldRotationKeepsAnotherGrantRotatedElsewhere(t *testing.T) {
 			siwc, _ := got["siwc"].(map[string]any)
 			if got["refresh_token"] != "rt-"+tc.want[0] || siwc["refresh_token"] != "sr-"+tc.want[1] {
 				t.Fatalf("stored = %v, want grants %v", got, tc.want)
+			}
+			if got["disabled"] != true {
+				t.Fatal("disabling the credential was lost")
 			}
 		})
 	}
@@ -725,5 +733,103 @@ func TestRefreshDoesNotRestoreARemovedField(t *testing.T) {
 				t.Fatalf("stored = %v, want the new tokens without the removed field", got)
 			}
 		})
+	}
+}
+
+// racingKeyValue lets another writer get ahead of every update while it is on.
+type racingKeyValue struct {
+	jetstream.KeyValue
+	ahead func()
+}
+
+func (r *racingKeyValue) Update(ctx context.Context, key string, value []byte, revision uint64) (uint64, error) {
+	if r.ahead != nil {
+		r.ahead()
+	}
+	return r.KeyValue.Update(ctx, key, value, revision)
+}
+
+func TestRefreshHeldAfterLostRacesKeepsTheLastEdit(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "raced.json"
+	mustSave(t, stores[0], tokens(id, "1", "note", "0"), false)
+	racing := &racingKeyValue{KeyValue: kv.kv}
+	store, err := NewAuthStore(NewKV(kv.bucket, racing), filepath.Join(t.TempDir(), "auths"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	edits := 0
+	racing.ahead = func() {
+		edits++
+		mustSave(t, stores[0], tokens(id, "1", "note", strconv.Itoa(edits)), false)
+	}
+	if _, err := store.Save(refreshed(ctx, tokens(id, "1", "note", "0")), tokens(id, "2", "note", "0")); !errors.Is(err, ErrConflict) {
+		t.Fatalf("save = %v, want a conflict", err)
+	}
+	racing.ahead = nil
+	waitFor(t, "the rotation to be stored", func() bool { return store.storeAllHeld(ctx) })
+	if got := storedMetadata(t, kv, id); got["refresh_token"] != "rt-2" || got["note"] != strconv.Itoa(edits) {
+		t.Fatalf("stored = %v, want the rotated grant and edit %d", got, edits)
+	}
+}
+
+func TestSpoolFileThatCouldNotBeReplacedIsRepaired(t *testing.T) {
+	for name, edit := range map[string]string{"untouched": "", "edited since": `{"type":"test","note":"mine"}`} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 1)
+			ctx := testContext(t)
+			const id = "file.json"
+			mustSave(t, stores[0], tokens(id, "1"), false)
+			store, _ := unreachable(t, kv, 1)
+			if _, err := store.Save(ctx, tokens(id, "2")); err == nil {
+				t.Fatal("the failed save was not reported")
+			}
+			mustSave(t, stores[0], tokens(id, "3"), false)
+			path := filepath.Join(store.AuthDir(), id)
+			if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			store.storeAllHeld(ctx)
+			if err := os.Remove(path + ".tmp"); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := kv.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := string(entry.Value)
+			if edit != "" {
+				want = edit
+				if err := os.WriteFile(path, []byte(edit), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store.storeAllHeld(ctx)
+			if !fileEquals(path, want) {
+				t.Fatalf("the spool file is not %s", want)
+			}
+		})
+	}
+}
+
+func TestChangesToABusyCredentialKeepTheirOrder(t *testing.T) {
+	stores, _ := newAuthStores(t, 1)
+	store := stores[0]
+	for round := range 30 {
+		id := fmt.Sprintf("busy-%d.json", round)
+		e := store.entry(id)
+		e.mu.Lock()
+		e.noteStored(1, []byte(`{"refresh_token":"rt-1"}`))
+		e.hold([]byte(`{"refresh_token":"rt-2"}`))
+		recreated := `{"refresh_token":"rt-new"}`
+		store.applyEvent(Event{Change: &Change{Entry: Entry{ID: id, Revision: 2}, Deleted: true}})
+		store.applyEvent(Event{Change: &Change{Entry: Entry{ID: id, Revision: 3, Value: []byte(recreated)}}})
+		e.mu.Unlock()
+		path := filepath.Join(store.AuthDir(), id)
+		waitFor(t, "the recreated credential", func() bool { return fileEquals(path, recreated) })
 	}
 }

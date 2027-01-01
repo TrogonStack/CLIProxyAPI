@@ -157,10 +157,13 @@ func (j *RefreshJournal) heldClaim(key string) (heldClaim, bool) {
 	return claim, ok
 }
 
-func (j *RefreshJournal) settled(key string) {
+// settled forgets a claim, unless the grant was claimed anew since.
+func (j *RefreshJournal) settled(key string, claim heldClaim) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	delete(j.held, key)
+	if j.held[key].revision == claim.revision {
+		delete(j.held, key)
+	}
 }
 
 // releaseUnused gives back a claim whose caller sent nothing, once the bucket
@@ -193,7 +196,7 @@ func (j *RefreshJournal) releaseUnused(key string, claim []byte) {
 
 // record stores the outcome of an exchange. It reports an outcome that cannot be
 // stored, but not one that is merely late: that one is stored in the background.
-func (j *RefreshJournal) record(ctx context.Context, key string, attempt func(context.Context) (retry bool, err error)) error {
+func (j *RefreshJournal) record(ctx context.Context, key string, claim heldClaim, attempt func(context.Context) (retry bool, err error)) error {
 	late := false
 	run := func(ctx context.Context) error {
 		return untilRecorded(ctx, func() (bool, error) {
@@ -206,14 +209,14 @@ func (j *RefreshJournal) record(ctx context.Context, key string, attempt func(co
 	err := run(waitCtx)
 	cancel()
 	if err == nil || !late {
-		j.settled(key)
+		j.settled(key, claim)
 		return err
 	}
 	log.WithError(err).Warn("nats store: a refresh outcome is not recorded yet, recording it in the background")
 	j.recording.Add(1)
 	go func() {
 		defer j.recording.Done()
-		defer j.settled(key)
+		defer j.settled(key, claim)
 		if err := run(context.Background()); err != nil {
 			log.WithError(err).Error("nats store: a refresh outcome could not be recorded")
 		}
@@ -368,7 +371,7 @@ func (j *RefreshJournal) RefreshComplete(ctx context.Context, key string, receip
 	if !ok {
 		return fmt.Errorf("refresh receipt claim missing")
 	}
-	return j.record(ctx, key, func(ctx context.Context) (bool, error) {
+	return j.record(ctx, key, claim, func(ctx context.Context) (bool, error) {
 		// Only this process writes over its claim, so a write at that revision needs no
 		// read first. One is made to find out why it was refused.
 		_, err := j.kv.Update(ctx, key, receipt, claim.revision)
@@ -404,7 +407,7 @@ func (j *RefreshJournal) RefreshRelease(ctx context.Context, key string) error {
 	if !ok {
 		return nil
 	}
-	return j.record(ctx, key, func(ctx context.Context) (bool, error) {
+	return j.record(ctx, key, claim, func(ctx context.Context) (bool, error) {
 		_, err := j.kv.Update(ctx, key, []byte(releasedRefreshClaim), claim.revision)
 		if !errors.Is(err, ErrConflict) {
 			return true, err

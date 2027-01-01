@@ -1949,7 +1949,7 @@ func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *
 		return auth, false, nil
 	}
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
-	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
+	refreshed, errRefresh := m.refreshRejected(ctx, auth.ID, failedToken)
 	if isAntigravityProvider(auth.Provider) && isAntigravityRevokedGrantError(errRefresh) {
 		allowAntigravityUnboundFailoverOnRevokedGrant(ctx)
 	}

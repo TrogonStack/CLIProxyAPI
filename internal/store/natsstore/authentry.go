@@ -39,6 +39,10 @@ type authEntry struct {
 	removed map[string]struct{}
 	// held is the credential an outage kept from being stored, if any.
 	held *heldAuth
+	// outdatedFile is what the spool file still holds when replacing it failed.
+	outdatedFile []byte
+	// changes are the watched changes waiting for the entry to be free.
+	changes changeQueue
 }
 
 // heldAuth is a rendered credential waiting to be stored, possibly the only copy of
@@ -89,8 +93,13 @@ func (e *authEntry) latest() []byte {
 // hold keeps data until the bucket can be reached. Holding again replaces the data but
 // not what it is compared with, which stays the last value known to be stored.
 func (e *authEntry) hold(data []byte) {
+	e.holdFrom(data, e.stored, e.revision)
+}
+
+// holdFrom is hold for data made from another value than the stored one.
+func (e *authEntry) holdFrom(data, base []byte, baseRevision uint64) {
 	if e.held == nil {
-		e.held = &heldAuth{base: e.stored, baseRevision: e.revision}
+		e.held = &heldAuth{base: base, baseRevision: baseRevision}
 	} else {
 		e.held.attempts = append(e.held.attempts, e.held.data)
 		if extra := len(e.held.attempts) - maxReplacedSecrets; extra > 0 {
@@ -294,7 +303,7 @@ func (h *heldAuth) grantChange(stored secrets, grant func(secrets) secrets) gran
 
 // merge applies what this replica changed, from the base to the held value, to the one
 // stored in the meantime. It reports false when the stored value has to stay as it is,
-// because all this replica has to add was replaced there too. A grant stored by another
+// because it belongs to another account or nothing tells what was changed. A grant stored by another
 // replica is known to work, so it wins, unless it merely continues the account that was
 // replaced here with a different one.
 func (h *heldAuth) merge(stored []byte) ([]byte, bool) {
@@ -315,15 +324,12 @@ func (h *heldAuth) merge(stored []byte) ([]byte, bool) {
 	if (outer.there || nested.there) && !sameIdentity(mine, theirs) {
 		return nil, false
 	}
-	if outer.conflict && !(nested.here && !nested.there) || nested.conflict && !(outer.here && !outer.there) {
-		return nil, false
-	}
 	// The stored grant stays where somebody else replaced it.
 	stays := func(key string) bool {
 		if key == nestedGrant {
 			return nested.there
 		}
-		return outer.there && isSecretField(key)
+		return outer.there && (isSecretField(key) || strings.Contains(strings.ToLower(key), "expir"))
 	}
 	for key, value := range mine {
 		if !reflect.DeepEqual(before[key], value) && !stays(key) {

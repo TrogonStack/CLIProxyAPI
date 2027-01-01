@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -28,17 +29,47 @@ func (s *AuthStore) applyEvent(ev Event) {
 	})
 }
 
+// changeQueue keeps the order of the changes to one credential while it is busy. A
+// deletion ends what came before it, so it must not trade places with a recreation.
+type changeQueue struct {
+	mu      sync.Mutex
+	waiting []func()
+	running bool
+}
+
 // whenFree runs do at once, or in the background while the credential is busy, so one
-// slow save does not hold up the changes to all others. Changes may then arrive out of
-// order, which their revisions sort out.
+// slow save does not hold up the changes to all others.
 func (s *AuthStore) whenFree(id string, do func()) {
 	e := s.entry(id)
-	if !e.mu.TryLock() {
-		go do()
+	q := &e.changes
+	q.mu.Lock()
+	if !q.running && e.mu.TryLock() {
+		e.mu.Unlock()
+		q.mu.Unlock()
+		do()
 		return
 	}
-	e.mu.Unlock()
-	do()
+	defer q.mu.Unlock()
+	q.waiting = append(q.waiting, do)
+	if !q.running {
+		q.running = true
+		go q.run()
+	}
+}
+
+func (q *changeQueue) run() {
+	for {
+		q.mu.Lock()
+		if len(q.waiting) == 0 {
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
+		do := q.waiting[0]
+		q.waiting = q.waiting[1:]
+		q.mu.Unlock()
+		do()
+	}
 }
 
 // applyChange writes or removes one credential file. A change at or below the

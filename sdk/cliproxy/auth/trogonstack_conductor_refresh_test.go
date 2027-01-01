@@ -46,6 +46,10 @@ func TestRefreshBlockedByAnOutageIsRepeated(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager.StartAutoRefresh(ctx, time.Hour)
+	// A token this one replaced is still waiting for its turn.
+	manager.mu.Lock()
+	manager.refreshRetrying = map[string]struct{}{"a\x00older": {}}
+	manager.mu.Unlock()
 	t.Cleanup(manager.StopAutoRefresh)
 
 	rejected := &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized}
@@ -70,5 +74,56 @@ func TestRefreshBlockedByAnOutageIsRepeated(t *testing.T) {
 			t.Fatalf("the credential is still out of use: token %s, unavailable %v until %v, %v, model %+v", authAccessToken(current), current.Unavailable, current.NextRetryAfter, current.LastError, current.ModelStates["m"])
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestUnsentRefreshIsNotRepeatedAfterShutdown(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
+	exec := &countingRefreshExecutor{id: "single-use"}
+	manager.RegisterExecutor(exec)
+	if _, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "old", "refresh_token": "grant"}}); err != nil {
+		t.Fatal(err)
+	}
+	manager.StartAutoRefresh(ctx, time.Hour)
+	if err := manager.StopAutoRefreshContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if manager.repeatRefresh("a", "old") || exec.refreshCalls.Load() != 0 {
+		t.Fatal("a refresh started after the shutdown")
+	}
+}
+
+// recoveringExecutor first finds a grant obtained earlier, whose access token has expired.
+type recoveringExecutor struct{ countingRefreshExecutor }
+
+func (e *recoveringExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
+	refreshed := auth.Clone()
+	if e.refreshCalls.Add(1) == 1 {
+		refreshed.Metadata["access_token"], refreshed.Metadata["refresh_token"] = "recovered", "unspent"
+		refreshed.Metadata["expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+		return refreshed, nil
+	}
+	if auth.Metadata["refresh_token"] != "unspent" {
+		return nil, errors.New("the recovered grant was not stored")
+	}
+	refreshed.Metadata["access_token"], refreshed.Metadata["refresh_token"] = "new", "next"
+	refreshed.Metadata["expired"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+	return refreshed, nil
+}
+
+func TestRecoveredGrantIsRefreshedBeforeItIsUsed(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
+	exec := &recoveringExecutor{countingRefreshExecutor{id: "single-use"}}
+	manager.RegisterExecutor(exec)
+	registered, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "old", "refresh_token": "grant"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected := &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized}
+	got, ok, err := manager.refreshAfterUnauthorizedForRequest(ctx, registered, rejected, false)
+	if err != nil || !ok || authAccessToken(got) != "new" || exec.refreshCalls.Load() != 2 {
+		t.Fatalf("refresh = token %s, %v, %v after %d refreshes, want a usable token after 2", authAccessToken(got), ok, err, exec.refreshCalls.Load())
 	}
 }

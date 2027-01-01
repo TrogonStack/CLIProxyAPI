@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -185,24 +186,27 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 
 	// Rendering consumes these, so a repeated attempt restores them.
 	storage, patch := auth.Storage, auth.CodexRefreshPatch
-	var data []byte
+	untouched := untouchedFields(cliproxyauth.RefreshedFrom(ctx), auth)
+	var data, base []byte
+	var baseRevision uint64
 	for attempt := range maxSaveAttempts {
+		base, baseRevision = e.stored, e.revision
 		if !replacement {
 			known := e.latest()
 			switch {
 			case patch == nil && refreshedFromOther(cliproxyauth.RefreshedFrom(ctx), auth, known):
 				log.Warnf("nats store: auth %s was replaced while it was refreshed, keeping the stored credentials", id)
-				return path, s.takeStored(path, e, auth, known)
+				return adopted(path, s.takeStored(path, e, auth, known), errHeld)
 			case patch == nil && known != nil && e.gaveUp(authSecrets(auth)):
 				if !sameIdentity(auth.Metadata, decodeCredential(known)) {
-					return path, s.takeStored(path, e, auth, known)
+					return adopted(path, s.takeStored(path, e, auth, known), errHeld)
 				}
 				if err := adoptTokens(auth, known); err != nil {
 					return "", err
 				}
 				storage = nil
 			}
-			keepUntouchedFields(cliproxyauth.RefreshedFrom(ctx), auth, known, e.removed)
+			untouched.keep(auth, known, e.removed)
 		}
 		if data, err = s.render(ctx, path, auth); err != nil {
 			return "", err
@@ -243,9 +247,22 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 		}
 		auth.Storage, auth.CodexRefreshPatch = storage, patch
 	}
-	// Others keep changing it. The credential may hold the only copy of new tokens.
-	e.hold(data)
+	// Others keep changing it. The credential may hold the only copy of new tokens. Only a
+	// replacement may go over the last change, which the data was not made from.
+	if replacement {
+		base, baseRevision = e.stored, e.revision
+	}
+	e.holdFrom(data, base, baseRevision)
 	return "", &ConflictError{Bucket: s.kv.bucket, ID: id}
+}
+
+// adopted is the result of a save given up for a known credential. That one may itself
+// still wait to be stored, which the caller must hear about.
+func adopted(path string, err, errHeld error) (string, error) {
+	if err = errors.Join(err, errHeld); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // afterConflict waits a moment before a lost write is repeated. A replicated bucket may
@@ -328,30 +345,47 @@ func adoptTokens(auth *cliproxyauth.Auth, stored []byte) error {
 	return nil
 }
 
-// keepUntouchedFields takes the fields a refresh did not change from the stored
-// credential. A refresh runs for seconds on the copy it started from, and somebody may
-// have disabled or edited the credential in the meantime. A field missing there is only
-// dropped when somebody removed it, since a replica can hold some it never stored.
-func keepUntouchedFields(from, auth *cliproxyauth.Auth, known []byte, removed map[string]struct{}) {
+// untouchedByRefresh tells which fields a refresh left as they were. It is asked before
+// the save takes over anything from others, which would pass for a change of the refresh.
+type untouchedByRefresh struct {
+	disabled bool
+	field    func(key string) bool
+}
+
+func untouchedFields(from, auth *cliproxyauth.Auth) *untouchedByRefresh {
+	if from == nil {
+		return nil
+	}
+	result := maps.Clone(auth.Metadata)
+	return &untouchedByRefresh{
+		disabled: from.Disabled == auth.Disabled,
+		field: func(key string) bool {
+			return key != "disabled" && !isSecretField(key) && jsonOf(from.Metadata[key]) == jsonOf(result[key])
+		},
+	}
+}
+
+// keep takes the fields a refresh did not change from the stored credential. A refresh
+// runs for seconds on the copy it started from, and somebody may have disabled or edited
+// the credential in the meantime. A field missing there is only dropped when somebody
+// removed it, since a replica can hold some it never stored.
+func (u *untouchedByRefresh) keep(auth *cliproxyauth.Auth, known []byte, removed map[string]struct{}) {
 	stored := decodeCredential(known)
-	if from == nil || stored == nil || auth.Metadata == nil {
+	if u == nil || stored == nil || auth.Metadata == nil {
 		return
 	}
-	if from.Disabled == auth.Disabled {
+	if u.disabled {
 		adoptDisabled(auth, stored)
 	}
 	// Stored under its former name, a field is still there.
 	cliproxyauth.NormalizeCredentialMetadata(stored)
-	untouched := func(key string) bool {
-		return key != "disabled" && !isSecretField(key) && jsonOf(from.Metadata[key]) == jsonOf(auth.Metadata[key])
-	}
 	for key, value := range stored {
-		if untouched(key) && jsonOf(auth.Metadata[key]) != jsonOf(value) {
+		if u.field(key) && jsonOf(auth.Metadata[key]) != jsonOf(value) {
 			auth.Metadata[key] = value
 		}
 	}
 	for key := range removed {
-		if _, kept := stored[cliproxyauth.CanonicalCredentialMetadataKey(key)]; !kept && untouched(key) {
+		if _, kept := stored[cliproxyauth.CanonicalCredentialMetadataKey(key)]; !kept && u.field(key) {
 			delete(auth.Metadata, key)
 		}
 	}

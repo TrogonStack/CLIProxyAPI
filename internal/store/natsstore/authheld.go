@@ -57,12 +57,20 @@ func (s *AuthStore) storeAllHeld(ctx context.Context) bool {
 // the meantime is merged, a deletion wins, and so do other credentials: this replica was
 // cut off and acted on older knowledge. It expects e.mu to be held.
 func (s *AuthStore) storeHeld(ctx context.Context, id string, e *authEntry) error {
-	if e.held == nil {
-		return nil
-	}
 	path, err := s.absoluteAuthPath(id)
 	if err != nil {
 		e.held = nil
+		return nil
+	}
+	if e.held == nil {
+		if outdated := e.outdatedFile; outdated != nil {
+			// Any other content is an edit made since.
+			if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, outdated) {
+				e.updateFile(id, path, outdated)
+			} else if err == nil || errors.Is(err, os.ErrNotExist) {
+				e.outdatedFile = nil
+			}
+		}
 		return nil
 	}
 	for attempt := range maxSaveAttempts {
@@ -85,7 +93,8 @@ func (s *AuthStore) storeHeld(ctx context.Context, id string, e *authEntry) erro
 		if gone {
 			log.Warnf("nats store: auth %s was deleted while it could not be stored, dropping the update", id)
 			e.noteDeleted()
-			return removeSpoolFile(path)
+			e.updateFile(id, path, held.data)
+			return nil
 		}
 		data := held.data
 		if current.Revision != held.baseRevision {
@@ -95,7 +104,8 @@ func (s *AuthStore) storeHeld(ctx context.Context, id string, e *authEntry) erro
 					log.Warnf("nats store: auth %s was replaced while it could not be stored, keeping the stored credentials", id)
 				}
 				e.noteStored(current.Revision, current.Value)
-				return replaceSpoolFile(path, held.data, current.Value)
+				e.updateFile(id, path, held.data)
+				return nil
 			}
 			data = merged
 		}
@@ -112,9 +122,26 @@ func (s *AuthStore) storeHeld(ctx context.Context, id string, e *authEntry) erro
 		}
 		e.noteStored(rev, data)
 		log.Infof("nats store: auth %s is stored after an interruption", id)
-		return replaceSpoolFile(path, held.data, data)
+		e.updateFile(id, path, held.data)
+		return nil
 	}
 	return &ConflictError{Bucket: s.kv.bucket, ID: id}
+}
+
+// updateFile makes the spool file what is stored now. The bucket is settled at this
+// point, so a file that cannot be written is tried again on its own.
+func (e *authEntry) updateFile(id, path string, outdated []byte) {
+	var err error
+	if e.deleted {
+		err = removeSpoolFile(path)
+	} else {
+		err = replaceSpoolFile(path, outdated, e.stored)
+	}
+	e.outdatedFile = nil
+	if err != nil {
+		log.WithError(err).Warnf("nats store: the file of auth %s is out of date, trying again", id)
+		e.outdatedFile = outdated
+	}
 }
 
 // replaceSpoolFile writes data over a spool file that still holds expected. A file that

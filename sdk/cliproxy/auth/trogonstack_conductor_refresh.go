@@ -85,32 +85,63 @@ func (m *Manager) retryUnsentRefresh(id, failedAccessToken string, err error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, retrying := m.refreshRetrying[id]
+	// A newer token has to be refreshed on its own, whatever still waits for an older one.
+	key := id + "\x00" + failedAccessToken
+	_, retrying := m.refreshRetrying[key]
 	if _, shared := m.store.(SharedRefreshJournal); !shared || retrying || m.refreshCancel == nil {
 		return
 	}
 	if m.refreshRetrying == nil {
 		m.refreshRetrying = make(map[string]struct{})
 	}
-	m.refreshRetrying[id] = struct{}{}
+	m.refreshRetrying[key] = struct{}{}
 	go func() {
 		defer func() {
 			m.mu.Lock()
-			delete(m.refreshRetrying, id)
+			delete(m.refreshRetrying, key)
 			m.mu.Unlock()
 		}()
 		started := time.Now()
 		for pause := unsentRefreshPause; time.Since(started) < unsentRefreshLimit; pause = min(pause*2, unsentRefreshPauseMax) {
 			time.Sleep(pause)
-			m.mu.RLock()
-			current, stopped := m.auths[id].Clone(), m.refreshCancel == nil
-			m.mu.RUnlock()
-			if stopped || current == nil || current.Disabled || !authMatchesTokenPartition(current, failedAccessToken) {
-				return
-			}
-			if _, err := m.refreshAuthForRequest(context.Background(), id, failedAccessToken); !codex.IsRefreshPreSendError(err) {
+			if !m.repeatRefresh(id, failedAccessToken) {
 				return
 			}
 		}
 	}()
+}
+
+// repeatRefresh refreshes a credential that still has the rejected token, and reports
+// whether that has to be tried again. A shutdown either prevents the refresh or waits
+// for it, since the store must outlive a grant that was exchanged.
+func (m *Manager) repeatRefresh(id, failedAccessToken string) bool {
+	m.mu.Lock()
+	current := m.auths[id]
+	if m.refreshCancel == nil || current == nil || current.Disabled || !authMatchesTokenPartition(current, failedAccessToken) {
+		m.mu.Unlock()
+		return false
+	}
+	done := m.trackAutoRefreshLocked()
+	m.mu.Unlock()
+	defer done()
+	_, err := m.refreshAuthForRequest(context.Background(), id, failedAccessToken)
+	return codex.IsRefreshPreSendError(err)
+}
+
+// refreshRejected refreshes a credential whose access token was rejected. The refresh may
+// find a grant that somebody else obtained and never used, with an access token that has
+// expired since. That grant is stored by then, and refreshed again to get a usable token.
+func (m *Manager) refreshRejected(ctx context.Context, id, failedAccessToken string) (*Auth, error) {
+	refreshed, err := m.refreshAuthForRequest(ctx, id, failedAccessToken)
+	if err != nil || refreshed == nil {
+		return refreshed, err
+	}
+	token := authAccessToken(refreshed)
+	expiry, known := refreshed.AccessTokenExpirationTime()
+	if token == "" || token == failedAccessToken || !known || expiry.IsZero() || expiry.After(time.Now()) {
+		return refreshed, nil
+	}
+	refreshed, err = m.refreshAuthForRequest(ctx, id, token)
+	m.retryUnsentRefresh(id, token, err)
+	return refreshed, err
 }
