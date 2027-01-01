@@ -1,12 +1,15 @@
 package natsstore
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/store/natsstore/natstest"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -317,7 +320,7 @@ func TestFailedDeleteKeepsTheCredential(t *testing.T) {
 		t.Fatal("the credential is gone on this replica only")
 	}
 	// The watcher reports the file it saw missing before it was put back.
-	if err := store.DeleteObserved(ctx, id); err != nil {
+	if err := store.PersistFile(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-1" {
@@ -337,5 +340,239 @@ func TestReconnectingDoesNotHoldUpCallers(t *testing.T) {
 	}
 	if nc.Opts.Timeout > dialTimeout || !nc.Opts.SkipHostLookup {
 		t.Fatalf("an attempt may take %v, lookups unbounded %v", nc.Opts.Timeout, !nc.Opts.SkipHostLookup)
+	}
+}
+
+// Reads fail too while get is set, and with land the next create is stored unnoticed.
+type brokenKeyValue struct {
+	jetstream.KeyValue
+	get, land bool
+}
+
+func (b *brokenKeyValue) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if b.get {
+		return nil, context.DeadlineExceeded
+	}
+	return b.KeyValue.Get(ctx, key)
+}
+
+func (b *brokenKeyValue) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	revision, err := b.KeyValue.Create(ctx, key, value, opts...)
+	if b.land {
+		b.land = false
+		return 0, context.DeadlineExceeded
+	}
+	return revision, err
+}
+
+func TestAnEarlierFileNeverReplacesARotation(t *testing.T) {
+	// The bucket stays away for the file as well, or is back by then.
+	for name, writes := range map[string]int32{"still away": 2, "back": 1} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 1)
+			ctx := testContext(t)
+			const id = "late.json"
+			mustSave(t, stores[0], tokens(id, "1"), false)
+			entry, err := kv.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, _ := unreachable(t, kv, writes)
+			if _, err := store.Save(refreshed(ctx, tokens(id, "1")), tokens(id, "2")); err == nil {
+				t.Fatal("the failed save was not reported")
+			}
+			if err := store.PutFile(ctx, id, entry.Value); !errors.Is(err, ErrConflict) {
+				t.Fatalf("earlier file = %v, want a conflict", err)
+			}
+			for !store.storeAllHeld(ctx) {
+			}
+			if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-2" {
+				t.Fatalf("stored grant = %v, want the rotated one", got)
+			}
+		})
+	}
+}
+
+func TestPersistingReadsTheFileAsItIsNow(t *testing.T) {
+	stores, kv := newAuthStores(t, 2)
+	a, b := stores[0], stores[1]
+	ctx := testContext(t)
+	const id = "now.json"
+	mustSave(t, a, tokens(id, "1"), false)
+	if _, err := b.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	off := tokens(id, "1")
+	off.Disabled = true
+	mustSave(t, b, off, false)
+	entry, err := kv.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The change arrives after the watcher noticed the earlier file.
+	e := a.entry(id)
+	e.mu.Lock()
+	persisted := make(chan error, 1)
+	go func() { persisted <- a.PersistFile(ctx, id) }()
+	time.Sleep(50 * time.Millisecond)
+	if err := writeSpoolFile(filepath.Join(a.AuthDir(), id), entry.Value); err != nil {
+		t.Fatal(err)
+	}
+	e.noteStored(entry.Revision, entry.Value)
+	e.mu.Unlock()
+	if err := <-persisted; err != nil {
+		t.Fatal(err)
+	}
+	if got := storedMetadata(t, kv, id)["disabled"]; got != true {
+		t.Fatal("the other replica's change was undone")
+	}
+	// A file being written is empty for a moment.
+	if err := os.WriteFile(filepath.Join(a.AuthDir(), id), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.PersistFile(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Get(ctx, id); err != nil {
+		t.Fatalf("an empty file deleted the credential: %v", err)
+	}
+}
+
+func TestFailedDeleteKeepsAHeldRotation(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "both.json"
+	mustSave(t, stores[0], tokens(id, "1"), false)
+	store, _ := unreachable(t, kv, 2)
+	if _, err := store.Save(refreshed(ctx, tokens(id, "1")), tokens(id, "2")); err == nil {
+		t.Fatal("the failed save was not reported")
+	}
+	if err := store.Delete(ctx, id); err == nil {
+		t.Fatal("the failed delete was not reported")
+	}
+	if !store.storeAllHeld(ctx) {
+		t.Fatal("the credential is still held back")
+	}
+	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-2" {
+		t.Fatalf("stored grant = %v, want the rotated one", got)
+	}
+}
+
+func TestSecondRotationFollowsOneThatLandedUnnoticed(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "second.json"
+	mustSave(t, stores[0], tokens(id, "1"), false)
+	store, flaky := unreachable(t, kv, 1)
+	flaky.land = true
+	if _, err := store.Save(refreshed(ctx, tokens(id, "1")), tokens(id, "2")); err == nil {
+		t.Fatal("the lost confirmation was not reported")
+	}
+	reachable := store.kv
+	store.kv = NewKV(kv.bucket, &brokenKeyValue{KeyValue: kv.kv, get: true})
+	if _, err := store.Save(refreshed(ctx, tokens(id, "2")), tokens(id, "3")); err == nil {
+		t.Fatal("the failed save was not reported")
+	}
+	store.kv = reachable
+	if !store.storeAllHeld(ctx) {
+		t.Fatal("the credential is still held back")
+	}
+	if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-3" {
+		t.Fatalf("stored grant = %v, want the last one", got)
+	}
+}
+
+func TestHeldUploadOfAnotherAccountWinsOverARefreshOfTheOldOne(t *testing.T) {
+	stores, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	const id = "other.json"
+	mustSave(t, stores[0], tokens(id, "1", "email", "old@example.com"), false)
+	store, _ := unreachable(t, kv, 1)
+	if _, err := store.Save(cliproxyauth.WithCredentialReplacement(ctx), tokens(id, "upload", "email", "new@example.com")); err == nil {
+		t.Fatal("the failed save was not reported")
+	}
+	mustSave(t, stores[0], tokens(id, "2", "email", "old@example.com"), false)
+	if !store.storeAllHeld(ctx) {
+		t.Fatal("the upload is still held back")
+	}
+	if got := storedMetadata(t, kv, id); got["refresh_token"] != "rt-upload" || got["email"] != "new@example.com" {
+		t.Fatalf("stored = %v, want the uploaded account", got)
+	}
+}
+
+func TestHeldCreateDoesNotUndoADeletion(t *testing.T) {
+	ctx := testContext(t)
+	const id = "created.json"
+	t.Run("deleted after it landed", func(t *testing.T) {
+		stores, kv := newAuthStores(t, 1)
+		store, err := NewAuthStore(NewKV(kv.bucket, &brokenKeyValue{KeyValue: kv.kv, land: true}), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Save(cliproxyauth.WithAuthCreationIntent(ctx), tokens(id, "1")); err == nil {
+			t.Fatal("the lost confirmation was not reported")
+		}
+		if err := stores[0].Delete(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		if !store.storeAllHeld(ctx) {
+			t.Fatal("the credential is still held back")
+		}
+		if _, err := kv.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("the deleted credential came back: %v", err)
+		}
+	})
+	t.Run("created again after a deletion", func(t *testing.T) {
+		stores, kv := newAuthStores(t, 1)
+		store := stores[0]
+		mustSave(t, store, tokens(id, "1"), false)
+		if err := store.Delete(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		reachable := store.kv
+		store.kv = NewKV(kv.bucket, &brokenKeyValue{KeyValue: kv.kv, get: true})
+		if err := store.PutFile(cliproxyauth.WithCredentialReplacement(ctx), id, []byte(`{"type":"test","access_token":"at-2"}`)); err == nil {
+			t.Fatal("the failed write was not reported")
+		}
+		store.kv = reachable
+		if !store.storeAllHeld(ctx) {
+			t.Fatal("the credential is still held back")
+		}
+		if _, err := kv.Get(ctx, id); err != nil {
+			t.Fatalf("the new credential was dropped: %v", err)
+		}
+	})
+}
+
+func TestTokensKeptInStorageAreRecognizedAsReplaced(t *testing.T) {
+	for name, caughtUp := range map[string]bool{"conflict": false, "change already applied": true} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 2)
+			a, b := stores[0], stores[1]
+			ctx := testContext(t)
+			const id = "storage.json"
+			auth := testAuth(id, map[string]any{"email": "x@example.com"})
+			auth.Provider, auth.Storage = "claude", &claude.ClaudeTokenStorage{AccessToken: "at-1", RefreshToken: "rt-1"}
+			if _, err := a.Save(cliproxyauth.WithAuthCreationIntent(ctx), auth); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Snapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+			mustSave(t, b, tokens(id, "2", "type", "claude", "email", "x@example.com"), false)
+			if caughtUp {
+				entry, err := kv.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.applyChange(Change{Entry: entry}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustSave(t, a, auth, false)
+			if got := storedMetadata(t, kv, id)["refresh_token"]; got != "rt-2" {
+				t.Fatalf("stored grant = %v, want the rotated one", got)
+			}
+		})
 	}
 }

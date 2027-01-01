@@ -1958,6 +1958,7 @@ func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *
 	}
 	if errRefresh != nil || refreshed == nil {
 		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
+		m.retryUnsentRefresh(auth.ID, failedToken, errRefresh)
 		return auth, false, nil
 	}
 	if failedToken != "" && authAccessTokenForRequest(ctx, refreshed, clientHeaders...) == failedToken && (refreshed.RejectedAccessToken == failedToken || refreshed.RejectedSIWCAccessToken == failedToken) {
@@ -2401,6 +2402,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 	} else {
 		updated, err = exec.Refresh(refreshCtx, base.Clone())
+		err = deferUnsentRefresh(store, err)
 	}
 	// A background refresh has no request to replay. Its existing version
 	// checks protect the store; only an in-flight request needs lineage proof.

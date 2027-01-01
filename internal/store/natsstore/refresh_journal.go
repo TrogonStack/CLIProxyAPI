@@ -45,7 +45,7 @@ type RefreshJournal struct {
 	// recorded before recording goes on without it.
 	recordWait time.Duration
 
-	// recording counts outcomes still being recorded in the background.
+	// recording counts outcomes and unused claims still being settled in the background.
 	recording sync.WaitGroup
 }
 
@@ -121,7 +121,11 @@ func (j *RefreshJournal) notClaimed(key string, claim []byte, err error) error {
 	}
 	j.unconfirmed[key][string(claim)] = struct{}{}
 	j.mu.Unlock()
-	go j.releaseUnused(key, claim)
+	j.recording.Add(1)
+	go func() {
+		defer j.recording.Done()
+		j.releaseUnused(key, claim)
+	}()
 	return &codex.RefreshPreSendError{Stage: "claim", Cause: err}
 }
 

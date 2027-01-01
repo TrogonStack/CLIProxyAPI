@@ -403,7 +403,7 @@ func (s *Store) EditConfig(ctx context.Context, write func() error) error {
 }
 
 // PersistAuthFiles stores the given spool credential files in the bucket, and
-// removes the credentials whose files are gone or empty. One that cannot be stored does
+// removes the credentials whose files are gone. One that cannot be stored does
 // not keep the others from being stored.
 func (s *Store) PersistAuthFiles(ctx context.Context, _ string, paths ...string) error {
 	var failed []error
@@ -417,18 +417,7 @@ func (s *Store) PersistAuthFiles(ctx context.Context, _ string, paths ...string)
 			log.WithError(err).Warnf("nats store: ignoring auth path %s", path)
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.auth.AuthDir(), filepath.FromSlash(id)))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			failed = append(failed, fmt.Errorf("nats store: read auth file: %w", err))
-			continue
-		}
-		if err != nil || len(data) == 0 {
-			if err := s.auth.DeleteObserved(ctx, id); err != nil {
-				failed = append(failed, err)
-			}
-			continue
-		}
-		if err := s.auth.PutFile(ctx, id, data); err != nil {
+		if err := s.auth.PersistFile(ctx, id); err != nil {
 			failed = append(failed, err)
 		}
 	}

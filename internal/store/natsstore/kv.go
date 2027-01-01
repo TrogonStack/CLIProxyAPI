@@ -187,6 +187,28 @@ func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
 	return nil
 }
 
+// deletedAt returns the revision of the delete marker a missing key has, or zero.
+func (k *KV) deletedAt(ctx context.Context, id string) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
+	defer cancel()
+	key, err := EncodeKey(id)
+	if err != nil {
+		return 0, err
+	}
+	history, err := k.kv.History(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || err == nil && len(history) == 0 {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("failed to read the history of %s in %s: %w", id, k.bucket, err)
+	}
+	last := history[len(history)-1]
+	if last.Operation() == jetstream.KeyValuePut {
+		return 0, nil
+	}
+	return last.Revision(), nil
+}
+
 // List returns every live entry in key order. Keys deleted while listing are skipped.
 func (k *KV) List(ctx context.Context) ([]Entry, error) {
 	keys, err := k.kv.ListKeys(ctx)

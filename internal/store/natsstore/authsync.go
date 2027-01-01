@@ -52,9 +52,9 @@ func (s *AuthStore) applyChange(change Change) error {
 	e := s.entry(change.ID)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	// A held credential is newer than the spool can tell. Storing it takes whatever
-	// changed in the meantime into account.
-	if change.Revision <= e.floor || e.held != nil {
+	// Storing a held credential takes what others stored in the meantime into account.
+	// A deletion ends it.
+	if change.Revision <= e.floor || e.held != nil && !change.Deleted {
 		return nil
 	}
 	if change.Deleted {

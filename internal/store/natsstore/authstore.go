@@ -188,7 +188,7 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 			case patch == nil && refreshedFromOther(cliproxyauth.RefreshedFrom(ctx), auth, known):
 				log.Warnf("nats store: auth %s was replaced while it was refreshed, keeping the stored credentials", id)
 				return path, s.takeStored(path, e, auth, known)
-			case patch == nil && known != nil && e.gaveUp(credentialSecrets(auth.Metadata)):
+			case patch == nil && known != nil && e.gaveUp(authSecrets(auth)):
 				if !sameIdentity(auth.Metadata, decodeCredential(known)) {
 					return path, s.takeStored(path, e, auth, known)
 				}
@@ -255,7 +255,7 @@ func (s *AuthStore) takeStored(path string, e *authEntry, auth *cliproxyauth.Aut
 	if metadata == nil {
 		return fmt.Errorf("nats store: the stored credential is not valid JSON")
 	}
-	e.noteReplaced(credentialSecrets(auth.Metadata))
+	e.noteReplaced(authSecrets(auth))
 	auth.Metadata = metadata
 	auth.Storage = nil
 	if err := writeSpoolFile(path, stored); err != nil {
@@ -268,7 +268,7 @@ func (s *AuthStore) takeStored(path string, e *authEntry, auth *cliproxyauth.Aut
 // dropSave gives up a save of a credential that no longer exists. Its file is removed,
 // since the file watcher would take a leftover for a new credential.
 func (s *AuthStore) dropSave(path string, e *authEntry, auth *cliproxyauth.Auth) error {
-	e.noteReplaced(credentialSecrets(auth.Metadata))
+	e.noteReplaced(authSecrets(auth))
 	if err := removeSpoolFile(path); err != nil {
 		return fmt.Errorf("nats store: remove the file of a deleted credential: %w", err)
 	}
@@ -397,13 +397,15 @@ func (s *AuthStore) Delete(ctx context.Context, id string) error {
 	for range maxSaveAttempts {
 		current, err := s.kv.Get(ctx, relID)
 		if err == nil {
-			e.noteStored(current.Revision, current.Value)
+			if e.held == nil {
+				e.noteStored(current.Revision, current.Value)
+			}
 			err = s.kv.Delete(ctx, relID, current.Revision)
 		} else if errors.Is(err, ErrNotFound) {
 			err = nil
 		}
 		if err == nil {
-			e.noteDeleted()
+			s.noteOwnDelete(ctx, relID, e)
 			if err := removeSpoolFile(path); err != nil {
 				return fmt.Errorf("nats store: delete auth file: %w", err)
 			}
@@ -513,14 +515,57 @@ func (s *AuthStore) PutFile(ctx context.Context, id string, data []byte) error {
 	e := s.entry(id)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return s.putFile(ctx, id, e, data)
+}
+
+// PersistFile stores the credential file as it is in the spool, or removes the
+// credential when its file is gone. The file is read under the lock that every change to
+// it is made under, so an earlier version is never taken for an edit. An empty file is a
+// write in progress, not a wish to delete the credential for every replica.
+func (s *AuthStore) PersistFile(ctx context.Context, id string) error {
+	path, err := s.absoluteAuthPath(id)
+	if err != nil {
+		return err
+	}
+	e := s.entry(id)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	data, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return s.deleteObserved(ctx, id, e)
+	case err != nil:
+		return fmt.Errorf("nats store: read auth file: %w", err)
+	case len(bytes.TrimSpace(data)) == 0:
+		return nil
+	}
+	return s.putFile(ctx, id, e, data)
+}
+
+// noteOwnDelete records a delete this replica made, with the revision it got.
+func (s *AuthStore) noteOwnDelete(ctx context.Context, id string, e *authEntry) {
+	e.noteDeleted()
+	if revision, err := s.kv.deletedAt(ctx, id); err == nil {
+		e.floor = max(e.floor, revision)
+	}
+}
+
+// putFile expects e.mu to be held.
+func (s *AuthStore) putFile(ctx context.Context, id string, e *authEntry, data []byte) error {
 	replacement := cliproxyauth.IsCredentialReplacement(ctx)
 	if e.held != nil && bytes.Equal(e.held.data, data) && !replacement {
 		// The watcher noticed the file a held save rendered.
 		return s.storeHeld(ctx, id, e)
 	}
-	// The file may have been read before this replica learned that the credential is
-	// gone or its tokens were rotated.
+	// The file holds tokens that were rotated since, or a credential that is gone.
 	if !replacement && e.outdates(data) {
+		if latest := e.latest(); latest != nil {
+			if path, err := s.absoluteAuthPath(id); err == nil {
+				if err := writeSpoolFile(path, latest); err != nil {
+					return err
+				}
+			}
+		}
 		return &ConflictError{Bucket: s.kv.bucket, ID: id}
 	}
 	if e.held != nil {
@@ -575,28 +620,19 @@ func (s *AuthStore) PutFile(ctx context.Context, id string, data []byte) error {
 	return &ConflictError{Bucket: s.kv.bucket, ID: id}
 }
 
-// DeleteObserved removes a credential whose file disappeared from the spool,
+// deleteObserved removes a credential whose file disappeared from the spool,
 // but only the revision this store has seen. A credential it never saw, or one
 // that changed since, is left alone: the file went missing because a remote
 // delete was applied or a remote change has not arrived yet, not because the
-// credential should go.
-func (s *AuthStore) DeleteObserved(ctx context.Context, id string) error {
-	e := s.entry(id)
-	e.mu.Lock()
-	defer e.mu.Unlock()
+// credential should go. It expects e.mu to be held.
+func (s *AuthStore) deleteObserved(ctx context.Context, id string, e *authEntry) error {
 	if e.revision == 0 {
-		return nil
-	}
-	if path, err := s.absoluteAuthPath(id); err != nil {
-		return err
-	} else if _, err := os.Stat(path); err == nil {
-		// A delete that failed put the file back in the meantime.
 		return nil
 	}
 	err := s.kv.Delete(ctx, id, e.revision)
 	switch {
 	case err == nil:
-		e.noteDeleted()
+		s.noteOwnDelete(ctx, id, e)
 	case errors.Is(err, ErrConflict):
 		// A newer revision won; the watch reports it.
 		e.revision = 0

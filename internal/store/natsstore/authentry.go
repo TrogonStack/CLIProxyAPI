@@ -27,8 +27,8 @@ type authEntry struct {
 	// floor is the highest revision seen from any source, including deletes. A
 	// watched change at or below it is stale or an echo.
 	floor uint64
-	// secrets are the last ones known to be stored and replaced the ones that were
-	// given up, so whoever still holds those is recognized.
+	// secrets are those of the latest credential, held or stored, and replaced the ones
+	// it had before, so whoever still has those is recognized.
 	secrets  secrets
 	replaced []secrets
 	// deleted is set once the credential was seen deleted, and last is the value it had.
@@ -44,6 +44,9 @@ type heldAuth struct {
 	data         []byte
 	base         []byte
 	baseRevision uint64
+	// attempts are the values held before data. Each may have been stored without this
+	// replica learning about it.
+	attempts [][]byte
 }
 
 func (s *AuthStore) entry(id string) *authEntry {
@@ -85,21 +88,31 @@ func (e *authEntry) latest() []byte {
 func (e *authEntry) hold(data []byte) {
 	if e.held == nil {
 		e.held = &heldAuth{base: e.stored, baseRevision: e.revision}
+	} else {
+		e.held.attempts = append(e.held.attempts, e.held.data)
+		if extra := len(e.held.attempts) - maxReplacedSecrets; extra > 0 {
+			e.held.attempts = slices.Delete(e.held.attempts, 0, extra)
+		}
 	}
 	e.held.data = data
+	e.useSecrets(secretsOf(data))
 }
 
 func (e *authEntry) noteStored(revision uint64, value []byte) {
 	e.revision, e.stored = revision, value
 	e.floor = max(e.floor, revision)
 	e.deleted, e.last, e.held = false, nil, nil
-	stored := secretsOf(value)
-	if len(stored) == 0 || maps.Equal(stored, e.secrets) {
+	e.useSecrets(secretsOf(value))
+}
+
+// useSecrets makes these the current secrets and the ones before them replaced.
+func (e *authEntry) useSecrets(current secrets) {
+	if len(current) == 0 || maps.Equal(current, e.secrets) {
 		return
 	}
-	e.replaced = slices.DeleteFunc(e.replaced, func(old secrets) bool { return maps.Equal(old, stored) })
+	e.replaced = slices.DeleteFunc(e.replaced, func(old secrets) bool { return maps.Equal(old, current) })
 	e.noteReplaced(e.secrets)
-	e.secrets = stored
+	e.secrets = current
 }
 
 func (e *authEntry) noteDeleted() {
@@ -189,9 +202,10 @@ func credentialSecrets(metadata map[string]any) secrets {
 }
 
 // sameSecrets reports whether two credentials do not contradict each other's secrets.
-func sameSecrets(a, b map[string]any) bool {
-	mine, theirs := credentialSecrets(a), credentialSecrets(b)
-	for key, value := range mine {
+func sameSecrets(a, b map[string]any) bool { return credentialSecrets(a).agree(credentialSecrets(b)) }
+
+func (s secrets) agree(theirs secrets) bool {
+	for key, value := range s {
 		if other, ok := theirs[key]; ok && other != value {
 			return false
 		}
@@ -218,20 +232,37 @@ func refreshedFromOther(from, auth *cliproxyauth.Auth, known []byte) bool {
 	if from == nil || stored == nil {
 		return false
 	}
-	return !sameSecrets(from.Metadata, stored) && !sameSecrets(auth.Metadata, stored)
+	current := credentialSecrets(stored)
+	return !authSecrets(from).agree(current) && !authSecrets(auth).agree(current)
 }
 
-// mergeHeld applies what this replica changed, from base to held, to the value another
-// one stored in the meantime. It reports false when both changed the secrets: the stored
-// ones then win, since only one of two sign-ins can.
-func mergeHeld(base, held, stored []byte) ([]byte, bool) {
-	before, mine, theirs := decodeCredential(base), decodeCredential(held), decodeCredential(stored)
-	if before == nil || mine == nil || theirs == nil {
+// ours reports whether the stored secrets are ones this replica tried to store before,
+// so the write landed after all and was not made by somebody else.
+func (h *heldAuth) ours(stored []byte) bool {
+	current := secretsOf(stored)
+	return len(current) > 0 && slices.ContainsFunc(h.attempts, func(tried []byte) bool { return maps.Equal(secretsOf(tried), current) })
+}
+
+// merge applies what this replica changed, from the base to the held value, to the one
+// stored in the meantime. It reports false when the stored value has to stay as it is,
+// because the secrets were changed on both sides and only one of them can win. A grant
+// stored by another replica is known to work, so it wins, unless it merely continues the
+// account that was replaced here with a different one.
+func (h *heldAuth) merge(stored []byte) ([]byte, bool) {
+	before, mine, theirs := decodeCredential(h.base), decodeCredential(h.data), decodeCredential(stored)
+	ours := h.ours(stored)
+	if mine == nil || theirs == nil || before == nil && !ours {
 		return nil, false
 	}
-	theyReplaced := !sameSecrets(before, theirs)
-	if theyReplaced && !sameSecrets(mine, theirs) && (!sameSecrets(before, mine) || !sameIdentity(mine, theirs)) {
-		return nil, false
+	theyReplaced := !ours && !sameSecrets(before, theirs)
+	if theyReplaced && !sameSecrets(mine, theirs) {
+		replacedHere := !sameSecrets(before, mine)
+		if replacedHere && !sameIdentity(before, mine) && sameIdentity(before, theirs) {
+			return h.data, true
+		}
+		if replacedHere || !sameIdentity(mine, theirs) {
+			return nil, false
+		}
 	}
 	isSecret := func(key string) bool { return isCredentialKey(key) || cliproxyauth.IsAuthTokenPayloadKey(key) }
 	for key, value := range mine {
@@ -246,4 +277,17 @@ func mergeHeld(base, held, stored []byte) ([]byte, bool) {
 	}
 	merged, err := json.Marshal(theirs)
 	return merged, err == nil
+}
+
+// authSecrets returns the secrets a save of auth would write. The metadata goes over
+// what the storage object holds, as it does when the file is rendered.
+func authSecrets(auth *cliproxyauth.Auth) secrets {
+	found := make(secrets)
+	if auth.Storage != nil {
+		if raw, err := json.Marshal(auth.Storage); err == nil {
+			found = secretsOf(raw)
+		}
+	}
+	maps.Copy(found, credentialSecrets(auth.Metadata))
+	return found
 }

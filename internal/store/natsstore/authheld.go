@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"maps"
 	"os"
 	"time"
 
@@ -73,22 +72,29 @@ func (s *AuthStore) storeHeld(ctx context.Context, id string, e *authEntry) erro
 		if err != nil && !missing {
 			return err
 		}
-		if missing && held.baseRevision != 0 {
+		gone := missing && held.baseRevision != 0
+		if missing && !gone {
+			// Creating it may have worked without this replica learning about it, so
+			// somebody can have deleted it since.
+			deleted, err := s.kv.deletedAt(ctx, id)
+			if err != nil {
+				return err
+			}
+			gone = deleted > e.floor
+		}
+		if gone {
 			log.Warnf("nats store: auth %s was deleted while it could not be stored, dropping the update", id)
 			e.noteDeleted()
 			return removeSpoolFile(path)
 		}
 		data := held.data
 		if current.Revision != held.baseRevision {
-			merged, ok := mergeHeld(held.base, held.data, current.Value)
+			merged, ok := held.merge(current.Value)
 			if !ok {
 				if !sameJSON(held.data, current.Value) {
 					log.Warnf("nats store: auth %s was replaced while it could not be stored, keeping the stored credentials", id)
 				}
 				e.noteStored(current.Revision, current.Value)
-				if dropped := secretsOf(held.data); !maps.Equal(dropped, e.secrets) {
-					e.noteReplaced(dropped)
-				}
 				return replaceSpoolFile(path, held.data, current.Value)
 			}
 			data = merged
