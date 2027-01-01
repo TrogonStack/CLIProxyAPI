@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -20,6 +21,9 @@ import (
 // maxSaveAttempts bounds how often a save reloads the remote value and reapplies
 // its changes after losing a revision race.
 const maxSaveAttempts = 5
+
+// conflictPause is the pause after the first lost race. It doubles with every other one.
+const conflictPause = 25 * time.Millisecond
 
 // AuthStore keeps credentials in the auth bucket, one key per credential file,
 // with the file bytes as the value. The bucket is the source of truth; files
@@ -181,7 +185,8 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 
 	// Rendering consumes these, so a repeated attempt restores them.
 	storage, patch := auth.Storage, auth.CodexRefreshPatch
-	for range maxSaveAttempts {
+	var data []byte
+	for attempt := range maxSaveAttempts {
 		if !replacement {
 			known := e.latest()
 			switch {
@@ -197,9 +202,9 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 				}
 				storage = nil
 			}
+			keepUntouchedFields(cliproxyauth.RefreshedFrom(ctx), auth, known)
 		}
-		data, err := s.render(ctx, path, auth)
-		if err != nil {
+		if data, err = s.render(ctx, path, auth); err != nil {
 			return "", err
 		}
 		if e.held != nil {
@@ -218,6 +223,7 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 			return "", err
 		}
 
+		afterConflict(ctx, attempt)
 		current, err := s.kv.Get(ctx, id)
 		switch {
 		case errors.Is(err, ErrNotFound):
@@ -237,7 +243,18 @@ func (s *AuthStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, 
 		}
 		auth.Storage, auth.CodexRefreshPatch = storage, patch
 	}
+	// Others keep changing it. The credential may hold the only copy of new tokens.
+	e.hold(data)
 	return "", &ConflictError{Bucket: s.kv.bucket, ID: id}
+}
+
+// afterConflict waits a moment before a lost write is repeated. A replicated bucket may
+// answer reads from a server the winning write has not reached yet.
+func afterConflict(ctx context.Context, attempt int) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(conflictPause << attempt):
+	}
 }
 
 // write stores data over the expected revision, or creates it when that is zero.
@@ -257,6 +274,7 @@ func (s *AuthStore) takeStored(path string, e *authEntry, auth *cliproxyauth.Aut
 	}
 	e.noteReplaced(authSecrets(auth))
 	auth.Metadata = metadata
+	adoptDisabled(auth, metadata)
 	auth.Storage = nil
 	if err := writeSpoolFile(path, stored); err != nil {
 		return fmt.Errorf("nats store: write the stored credential: %w", err)
@@ -309,6 +327,48 @@ func adoptTokens(auth *cliproxyauth.Auth, stored []byte) error {
 	// The storage object would write the replaced tokens again.
 	auth.Storage = nil
 	return nil
+}
+
+// keepUntouchedFields takes the fields a refresh did not change from the stored
+// credential. A refresh runs for seconds on the copy it started from, and somebody may
+// have disabled or edited the credential in the meantime.
+func keepUntouchedFields(from, auth *cliproxyauth.Auth, known []byte) {
+	stored := decodeCredential(known)
+	if from == nil || stored == nil || auth.Metadata == nil {
+		return
+	}
+	if from.Disabled == auth.Disabled {
+		adoptDisabled(auth, stored)
+	}
+	for key, value := range stored {
+		if key == "disabled" || isCredentialKey(key) || cliproxyauth.IsAuthTokenPayloadKey(key) {
+			continue
+		}
+		if before, mine := jsonOf(from.Metadata[key]), jsonOf(auth.Metadata[key]); before == mine && mine != jsonOf(value) {
+			auth.Metadata[key] = value
+		}
+	}
+}
+
+func adoptDisabled(auth *cliproxyauth.Auth, stored map[string]any) {
+	disabled, ok := stored["disabled"].(bool)
+	if !ok || disabled == auth.Disabled {
+		return
+	}
+	auth.Disabled = disabled
+	if disabled {
+		auth.Status = cliproxyauth.StatusDisabled
+	} else if auth.Status == cliproxyauth.StatusDisabled {
+		auth.Status = cliproxyauth.StatusActive
+	}
+}
+
+func jsonOf(value any) string {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 func (s *AuthStore) finishSave(auth *cliproxyauth.Auth, path string) {
@@ -394,7 +454,7 @@ func (s *AuthStore) Delete(ctx context.Context, id string) error {
 	e := s.entry(relID)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for range maxSaveAttempts {
+	for attempt := range maxSaveAttempts {
 		current, err := s.kv.Get(ctx, relID)
 		if err == nil {
 			if e.held == nil {
@@ -419,6 +479,7 @@ func (s *AuthStore) Delete(ctx context.Context, id string) error {
 			}
 			return err
 		}
+		afterConflict(ctx, attempt)
 	}
 	return &ConflictError{Bucket: s.kv.bucket, ID: relID}
 }
@@ -585,7 +646,7 @@ func (s *AuthStore) putFile(ctx context.Context, id string, e *authEntry, data [
 		}
 	}
 
-	for range maxSaveAttempts {
+	for attempt := range maxSaveAttempts {
 		expected := e.revision
 		current, err := s.kv.Get(ctx, id)
 		missing := errors.Is(err, ErrNotFound)
@@ -616,6 +677,7 @@ func (s *AuthStore) putFile(ctx context.Context, id string, e *authEntry, data [
 		if !replacement {
 			return err
 		}
+		afterConflict(ctx, attempt)
 	}
 	return &ConflictError{Bucket: s.kv.bucket, ID: id}
 }

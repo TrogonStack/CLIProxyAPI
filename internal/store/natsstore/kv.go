@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -57,6 +58,8 @@ type KV struct {
 	bucket string
 	kv     jetstream.KeyValue
 	origin string
+	// connected tells whether requests reach a server now, nil when that is not known.
+	connected func() bool
 	// onWatch observes each watch Follow opens, for tests that drop it.
 	onWatch func(jetstream.KeyWatcher)
 }
@@ -68,6 +71,24 @@ type KVOption func(*KV)
 // wrote it. Without it values are stored raw, as the earlier backend did.
 // Reads accept both formats either way.
 func WithOrigin(origin string) KVOption { return func(k *KV) { k.origin = origin } }
+
+// WithConnection makes every request wait for a connection first. The client would keep a
+// request made without one and send it on reconnecting, long after its caller gave up.
+func WithConnection(nc *nats.Conn) KVOption { return func(k *KV) { k.connected = nc.IsConnected } }
+
+// connectionCheck is the pause between looks at a lost connection.
+const connectionCheck = 50 * time.Millisecond
+
+func (k *KV) awaitConnection(ctx context.Context) error {
+	for k.connected != nil && !k.connected() {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("bucket %s cannot be reached: %w", k.bucket, ctx.Err())
+		case <-time.After(connectionCheck):
+		}
+	}
+	return nil
+}
 
 // NewKV wraps the bucket handle.
 func NewKV(bucket string, kv jetstream.KeyValue, opts ...KVOption) *KV {
@@ -93,6 +114,9 @@ func (k *KV) wrap(value []byte, base uint64) ([]byte, error) {
 func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
 	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
 	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return Entry{}, err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return Entry{}, err
@@ -111,6 +135,9 @@ func (k *KV) Get(ctx context.Context, id string) (Entry, error) {
 func (k *KV) Create(ctx context.Context, id string, value []byte) (uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
 	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return 0, err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -158,6 +185,9 @@ func (k *KV) CreateOnce(ctx context.Context, id string, value []byte) (uint64, e
 func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint64) (uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
 	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return 0, err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err
@@ -177,6 +207,9 @@ func (k *KV) Update(ctx context.Context, id string, value []byte, expected uint6
 func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
 	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
 	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return err
@@ -191,6 +224,9 @@ func (k *KV) Delete(ctx context.Context, id string, expected uint64) error {
 func (k *KV) deletedAt(ctx context.Context, id string) (uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, kvOperationTimeout)
 	defer cancel()
+	if err := k.awaitConnection(ctx); err != nil {
+		return 0, err
+	}
 	key, err := EncodeKey(id)
 	if err != nil {
 		return 0, err

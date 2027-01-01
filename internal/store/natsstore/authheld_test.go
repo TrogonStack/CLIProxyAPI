@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -574,5 +575,84 @@ func TestTokensKeptInStorageAreRecognizedAsReplaced(t *testing.T) {
 				t.Fatalf("stored grant = %v, want the rotated one", got)
 			}
 		})
+	}
+}
+
+// A refresh runs for seconds on a copy of the credential that can be outdated by its end.
+func TestRefreshKeepsWhatOthersChangedMeanwhile(t *testing.T) {
+	for name, caughtUp := range map[string]bool{"conflict": false, "change already applied": true} {
+		t.Run(name, func(t *testing.T) {
+			stores, kv := newAuthStores(t, 2)
+			a, b := stores[0], stores[1]
+			ctx := testContext(t)
+			const id = "edited.json"
+			mustSave(t, a, tokens(id, "1", "note", "first"), false)
+			if _, err := b.Snapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+			off := tokens(id, "1", "note", "second")
+			off.Disabled = true
+			mustSave(t, b, off, false)
+			if caughtUp {
+				entry, err := kv.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.applyChange(Change{Entry: entry}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := tokens(id, "2", "note", "first")
+			if _, err := a.Save(refreshed(ctx, tokens(id, "1", "note", "first")), result); err != nil {
+				t.Fatal(err)
+			}
+			got := storedMetadata(t, kv, id)
+			if got["refresh_token"] != "rt-2" || got["disabled"] != true || got["note"] != "second" {
+				t.Fatalf("stored = %v, want the new tokens with the other replica's edits", got)
+			}
+			if !result.Disabled || result.Status != cliproxyauth.StatusDisabled {
+				t.Fatal("this replica goes on using a disabled credential")
+			}
+		})
+	}
+}
+
+func TestUnconfirmedClaimFoundByReadingCountsAsUnused(t *testing.T) {
+	settings, boot, _ := openRefreshJournals(t, 1)
+	journal, _ := flakyJournal(settings, boot, false)
+	journal.pendingGrace = time.Minute
+	ctx := testContext(t)
+	key := grantKey("f")
+	claim, err := newPendingClaim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := journal.kv.CreateOnce(ctx, key, claim); err != nil {
+		t.Fatal(err)
+	}
+	journal.unconfirmed[key] = map[string]struct{}{string(claim): {}}
+	if receipt, err := journal.RefreshRead(ctx, key); receipt != nil || err != nil {
+		t.Fatalf("receipt of a claim nobody used = %q, %v; want none", receipt, err)
+	}
+}
+
+// The client would send a request made without a connection once it is back.
+func TestNothingIsSentAfterItWasGivenUp(t *testing.T) {
+	_, kv := newAuthStores(t, 1)
+	ctx := testContext(t)
+	var connected atomic.Bool
+	guarded := NewKV(kv.bucket, kv.kv)
+	guarded.connected = connected.Load
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if _, err := guarded.CreateOnce(short, "a", []byte("1")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("write without a connection = %v", err)
+	}
+	if _, err := kv.Get(ctx, "a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("the write was sent anyway: %v", err)
+	}
+	time.AfterFunc(100*time.Millisecond, func() { connected.Store(true) })
+	if _, err := guarded.CreateOnce(ctx, "a", []byte("1")); err != nil {
+		t.Fatalf("write across a short interruption: %v", err)
 	}
 }

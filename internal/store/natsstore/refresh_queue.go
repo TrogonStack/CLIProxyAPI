@@ -251,7 +251,7 @@ func (q *RefreshQueue) Publish(ctx context.Context, req RefreshRequest) (bool, e
 	msgID := token + ":" + name
 	ack, err := q.js.PublishMsg(ctx, &nats.Msg{Subject: subject, Data: body}, jetstream.WithMsgID(msgID))
 	if err != nil {
-		if isSubjectFull(err) {
+		if isSubjectFull(err) || isDuplicateInProcess(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to queue refresh of %s: %w", req.CredentialID, err)
@@ -259,10 +259,20 @@ func (q *RefreshQueue) Publish(ctx context.Context, req RefreshRequest) (bool, e
 	return !ack.Duplicate, nil
 }
 
+// duplicateInProcessCode is JSStreamDuplicateMessageConflict, which the client does not name.
+const duplicateInProcessCode jetstream.ErrorCode = 10158
+
 // isSubjectFull reports the refusal of a request for a credential that already has one queued.
 func isSubjectFull(err error) bool {
 	var apiErr *jetstream.APIError
 	return errors.As(err, &apiErr) && strings.Contains(apiErr.Description, subjectFullText)
+}
+
+// isDuplicateInProcess reports the refusal of a request another replica is queuing at this
+// moment, which a replicated stream answers in place of a duplicate acknowledgement.
+func isDuplicateInProcess(err error) bool {
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == duplicateInProcessCode
 }
 
 // RefreshHandler performs one refresh request. Returning nil acknowledges it,

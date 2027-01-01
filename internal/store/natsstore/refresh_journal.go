@@ -161,13 +161,17 @@ func (j *RefreshJournal) settled(key string) {
 func (j *RefreshJournal) releaseUnused(key string, claim []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), refreshClaimCleanup)
 	defer cancel()
-	started := time.Now()
+	// Counted from the first answer: the write may land once the bucket is back.
+	var answered time.Time
 	_ = untilRecorded(ctx, func() (bool, error) {
 		attempt, cancelAttempt := context.WithTimeout(ctx, refreshClaimLanding)
 		defer cancelAttempt()
 		entry, err := j.kv.Get(attempt, key)
 		if errors.Is(err, ErrNotFound) {
-			return time.Since(started) < refreshClaimLanding, err
+			if answered.IsZero() {
+				answered = time.Now()
+			}
+			return time.Since(answered) < refreshClaimLanding, err
 		}
 		if err != nil {
 			return true, err
@@ -335,7 +339,8 @@ func (j *RefreshJournal) RefreshRead(ctx context.Context, key string) ([]byte, e
 		// Reading sends nothing, so the caller can simply try again.
 		return nil, &codex.RefreshPreSendError{Stage: "receipt-read", Cause: err}
 	}
-	if bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) {
+	// The caller of an unconfirmed claim sent nothing, so its grant is as good as unclaimed.
+	if bytes.Equal(entry.Value, []byte(releasedRefreshClaim)) || j.isUnconfirmed(key, entry.Value) {
 		return nil, nil
 	}
 	if isPendingClaim(entry.Value) {

@@ -65,7 +65,7 @@ func (s *AuthStore) storeHeld(ctx context.Context, id string, e *authEntry) erro
 		e.held = nil
 		return nil
 	}
-	for range maxSaveAttempts {
+	for attempt := range maxSaveAttempts {
 		held := *e.held
 		current, err := s.kv.Get(ctx, id)
 		missing := errors.Is(err, ErrNotFound)
@@ -103,6 +103,7 @@ func (s *AuthStore) storeHeld(ctx context.Context, id string, e *authEntry) erro
 		if missing || !sameJSON(current.Value, data) {
 			rev, err = s.write(ctx, id, data, current.Revision)
 			if errors.Is(err, ErrConflict) {
+				afterConflict(ctx, attempt)
 				continue
 			}
 			if err != nil {
