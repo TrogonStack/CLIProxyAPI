@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -36,4 +37,27 @@ func apiKeyItems(v any) ([]string, map[string]any, error) {
 		}
 	}
 	return keys, bindings, nil
+}
+
+// boundAPIKeyItems is the api-keys list to store for next, which was made from keys.
+// Every key keeps its credential binding. A list of the same length has keys edited in
+// place, so a changed key takes over the binding of the one it replaced.
+func boundAPIKeyItems(keys, next []string, bindings map[string]any) []any {
+	items := make([]any, 0, len(next))
+	for i, key := range next {
+		if len(next) == len(keys) && keys[i] != key {
+			if binding, ok := bindings[keys[i]].(map[string]any); ok {
+				renamed := maps.Clone(binding)
+				renamed["key"] = key
+				items = append(items, renamed)
+				continue
+			}
+		}
+		if binding, ok := bindings[key]; ok {
+			items = append(items, binding)
+			continue
+		}
+		items = append(items, key)
+	}
+	return items
 }

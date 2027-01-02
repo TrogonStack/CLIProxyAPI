@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -377,64 +378,17 @@ func (c *Client) GetLogs(after int64, limit int) ([]string, int64, error) {
 
 // GetAPIKeys fetches the list of client API keys.
 func (c *Client) GetAPIKeys() ([]string, error) {
-<<<<<<< HEAD
-	value, code, err := c.v8ConfigGet("access/api-keys")
-	if err == nil {
-		keys, _, errKeys := apiKeyItems(value)
-		return keys, errKeys
-	}
-	if err == errV8ConfigNodeMissing {
-		return nil, nil
-	}
-	if isRouteUnsupported(code) {
-		wrapper, errGet := c.getJSON("/v0/management/api-keys")
-		if errGet != nil {
-			return nil, errGet
-		}
-		keys, _, errKeys := apiKeyItems(wrapper["api-keys"])
-		return keys, errKeys
-	}
-	return nil, err
-}
-
-// replaceAPIKeys writes the complete access.api-keys list through the v8
-// config endpoint. The ETag captured on the read is sent as If-Match so a
-// write is rejected with 412 if another client saved after the read. A 405/501
-// write status means this specific route is unimplemented and falls back to
-// the supplied v0 operation; 412 and other statuses are surfaced.
-func (c *Client) replaceAPIKeys(keys []string, bindings map[string]any, etag string, v0 func() error) error {
-	entries := make([]any, 0, len(keys))
-	for _, key := range keys {
-		if binding, ok := bindings[key]; ok {
-			entries = append(entries, binding)
-			continue
-		}
-		entries = append(entries, key)
-	}
-	body, _ := json.Marshal(entries)
-	headers := http.Header{}
-	if etag != "" {
-		headers.Set("If-Match", etag)
-	}
-	data, code, _, err := c.doRequestHeaders("PUT", "/v8/management/config/access/api-keys", strings.NewReader(string(body)), headers)
-	if err == nil && code < 400 {
-		return nil
-	}
-	if code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented {
-		return v0()
-	}
-=======
 	value, err := c.configNode(http.MethodGet, "access/api-keys")
 	if err != nil {
 		return nil, err
 	}
-	return stringSlice(value)
+	keys, _, err := apiKeyItems(value)
+	return keys, err
 }
 
 // mutateAPIKeys writes the entire key list only if the read snapshot is still current.
 func (c *Client) mutateAPIKeys(mutator func(keys []string) ([]string, error)) error {
 	cfg, etag, _, err := c.configSnapshot()
->>>>>>> refs/tags/v8.2.0
 	if err != nil {
 		return err
 	}
@@ -442,46 +396,20 @@ func (c *Client) mutateAPIKeys(mutator func(keys []string) ([]string, error)) er
 		return fmt.Errorf("cannot modify api-keys: server returned no config version (ETag)")
 	}
 	access, _ := cfg["access"].(map[string]any)
-	keys, err := stringSlice(access["api-keys"])
+	keys, bindings, err := apiKeyItems(access["api-keys"])
 	if err != nil {
 		return err
 	}
-	next, errMut := mutator(keys)
+	next, errMut := mutator(slices.Clone(keys))
 	if errMut != nil {
 		return errMut
 	}
-	return c.writeJSON(http.MethodPut, "/config/access/api-keys", next, http.Header{"If-Match": {etag}})
+	return c.writeJSON(http.MethodPut, "/config/access/api-keys", boundAPIKeyItems(keys, next, bindings), http.Header{"If-Match": {etag}})
 }
 
-<<<<<<< HEAD
-// mutateAPIKeys reads the current access.api-keys list, applies mutator, and
-// writes it back conditionally so concurrent edits are not silently lost.
-// It falls back to the v0 contract only when v8 is unsupported.
-func (c *Client) mutateAPIKeys(mutator func(keys []string, bindings map[string]any) ([]string, error), v0 func() error) error {
-	keys, bindings, etag, code, err := c.apiKeysV8()
-	if err == nil {
-		if etag == "" {
-			return fmt.Errorf("cannot modify api-keys: server returned no config version (ETag); refusing unconditional replace")
-		}
-		next, errMut := mutator(keys, bindings)
-		if errMut != nil {
-			return errMut
-		}
-		return c.replaceAPIKeys(next, bindings, etag, v0)
-	}
-	if isRouteUnsupported(code) {
-		return v0()
-	}
-	return err
-}
-
-// AddAPIKey adds a new API key. On v8 it appends to access.api-keys; on v0 it
-// falls back to the legacy patch contract.
-=======
 // AddAPIKey appends a client API key.
->>>>>>> refs/tags/v8.2.0
 func (c *Client) AddAPIKey(key string) error {
-	return c.mutateAPIKeys(func(keys []string, _ map[string]any) ([]string, error) {
+	return c.mutateAPIKeys(func(keys []string) ([]string, error) {
 		return append(keys, key), nil
 	})
 }
@@ -491,22 +419,12 @@ func (c *Client) AddAPIKey(key string) error {
 // longer has that value at this position the write is refused instead of
 // silently editing a shifted entry.
 func (c *Client) EditAPIKey(index int, newValue string, expected ...string) error {
-	return c.mutateAPIKeys(func(keys []string, bindings map[string]any) ([]string, error) {
+	return c.mutateAPIKeys(func(keys []string) ([]string, error) {
 		if index < 0 || index >= len(keys) {
 			return nil, fmt.Errorf("index %d out of range", index)
 		}
 		if len(expected) > 0 && keys[index] != expected[0] {
 			return nil, fmt.Errorf("api-keys changed since selection (entry at index %d no longer matches); please refresh", index)
-		}
-		// A renamed key keeps its credential binding.
-		if binding, ok := bindings[keys[index]].(map[string]any); ok {
-			renamed := make(map[string]any, len(binding))
-			for field, value := range binding {
-				renamed[field] = value
-			}
-			renamed["key"] = newValue
-			delete(bindings, keys[index])
-			bindings[newValue] = renamed
 		}
 		keys[index] = newValue
 		return keys, nil
@@ -517,7 +435,7 @@ func (c *Client) EditAPIKey(index int, newValue string, expected ...string) erro
 // value shown to the user, so a concurrent reorder/delete is refused rather
 // than removing the wrong entry.
 func (c *Client) DeleteAPIKey(index int, expected ...string) error {
-	return c.mutateAPIKeys(func(keys []string, _ map[string]any) ([]string, error) {
+	return c.mutateAPIKeys(func(keys []string) ([]string, error) {
 		if index < 0 || index >= len(keys) {
 			return nil, fmt.Errorf("index %d out of range", index)
 		}
@@ -528,37 +446,6 @@ func (c *Client) DeleteAPIKey(index int, expected ...string) error {
 	})
 }
 
-<<<<<<< HEAD
-// apiKeysV8 reads the access.api-keys list together with the ETag of the exact
-// config snapshot it came from, so a subsequent replace is conditional on that
-// same version. Reading the root document (rather than the child node) keeps
-// the list value and its version consistent even when the node is absent.
-func (c *Client) apiKeysV8() ([]string, map[string]any, string, int, error) {
-	data, code, hdr, err := c.doRequest("GET", "/v8/management/config", nil)
-	etag := ""
-	if hdr != nil {
-		etag = hdr.Get("ETag")
-	}
-	if err != nil {
-		return nil, nil, "", code, err
-	}
-	if code >= 400 {
-		return nil, nil, "", code, fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(data)))
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, nil, "", code, err
-	}
-	var node any
-	if access, ok := doc["access"].(map[string]any); ok {
-		node = access["api-keys"]
-	}
-	keys, bindings, err := apiKeyItems(node)
-	return keys, bindings, etag, code, err
-}
-
-=======
->>>>>>> refs/tags/v8.2.0
 func stringSlice(v any) ([]string, error) {
 	if v == nil {
 		return nil, nil
