@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -152,4 +154,124 @@ func TestRecoveredGrantIsRefreshedBeforeItIsUsed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// waitingExecutor takes a while to find out that the journal cannot be reached.
+type waitingExecutor struct{ countingRefreshExecutor }
+
+func (e *waitingExecutor) Refresh(ctx context.Context, _ *Auth) (*Auth, error) {
+	e.refreshCalls.Add(1)
+	select {
+	case <-ctx.Done():
+		return nil, &codex.RefreshPreSendError{Stage: "claim", Cause: ctx.Err()}
+	case <-time.After(5 * time.Second):
+		return nil, &codex.RefreshPreSendError{Stage: "claim", Cause: errors.New("journal unreachable")}
+	}
+}
+
+// Requests for one credential refresh it one at a time. During an outage the last one
+// must not wait as often as there are requests before it.
+func TestConcurrentRequestsShareAnUnsentRefresh(t *testing.T) {
+	rejected := &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized}
+	for name, firstLeaves := range map[string]bool{"all stay": false, "the first client leaves": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
+				exec := &waitingExecutor{countingRefreshExecutor{id: "single-use"}}
+				manager.RegisterExecutor(exec)
+				registered, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "old", "refresh_token": "grant"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				firstCtx, leave := context.WithCancel(ctx)
+				defer leave()
+				started := time.Now()
+				var requests sync.WaitGroup
+				request := func(ctx context.Context) {
+					requests.Go(func() {
+						if _, ok, err := manager.refreshAfterUnauthorizedForRequest(ctx, registered, rejected, false); ok || err != nil {
+							t.Errorf("refresh during the outage = %v, %v", ok, err)
+						}
+					})
+				}
+				request(firstCtx)
+				synctest.Wait()
+				for range 8 {
+					request(ctx)
+				}
+				synctest.Wait()
+				want := int32(1)
+				if firstLeaves {
+					// Its failure says nothing about the journal, so the others look for themselves.
+					want = 2
+					leave()
+				}
+				requests.Wait()
+				if took := time.Since(started); took > 6*time.Second || exec.refreshCalls.Load() != want {
+					t.Fatalf("9 requests took %v and %d refreshes, want %d", took, exec.refreshCalls.Load(), want)
+				}
+			})
+		})
+	}
+}
+
+// However long the journal was away, the credential must be back soon after it.
+func TestRefreshIsRepeatedSoonAfterALongOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
+		exec := &unsentRefreshExecutor{countingRefreshExecutor: countingRefreshExecutor{id: "single-use"}}
+		exec.failures.Store(1 << 20)
+		manager.RegisterExecutor(exec)
+		registered, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "old", "refresh_token": "grant"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.StartAutoRefresh(ctx, time.Hour)
+		defer manager.StopAutoRefresh()
+		rejected := &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized}
+		if _, ok, err := manager.refreshAfterUnauthorizedForRequest(ctx, registered, rejected, false); ok || err != nil {
+			t.Fatalf("refresh during the outage = %v, %v", ok, err)
+		}
+		time.Sleep(40 * time.Second)
+		exec.failures.Store(0)
+		time.Sleep(5 * time.Second)
+		if current, _ := manager.GetByID("a"); authAccessToken(current) != "new" {
+			t.Fatal("the credential was not refreshed within 5s of the outage")
+		}
+	})
+}
+
+// A credential uploaded during a refresh has a grant of its own, which the failure of the
+// one before says nothing about.
+func TestReplacedCredentialDoesNotShareTheOldRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		manager := NewManager(savingSharedStore{sharedJournalStore{RefreshJournal: codex.NewMemoryRefreshJournal()}}, nil, nil)
+		exec := &waitingExecutor{countingRefreshExecutor{id: "single-use"}}
+		manager.RegisterExecutor(exec)
+		register := func(generation string) {
+			if _, err := manager.Register(ctx, &Auth{ID: "a", Provider: "single-use", Status: StatusActive, Metadata: map[string]any{"access_token": "at-" + generation, "refresh_token": "rt-" + generation}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		register("old")
+		var requests sync.WaitGroup
+		refresh := func() {
+			requests.Go(func() {
+				if _, err := manager.ForceRefreshAuth(ctx, "a"); !codex.IsRefreshPreSendError(err) {
+					t.Errorf("refresh during the outage = %v", err)
+				}
+			})
+		}
+		refresh()
+		synctest.Wait()
+		register("new")
+		refresh()
+		requests.Wait()
+		if calls := exec.refreshCalls.Load(); calls != 2 {
+			t.Fatalf("%d refreshes, want one for each credential", calls)
+		}
+	})
 }
